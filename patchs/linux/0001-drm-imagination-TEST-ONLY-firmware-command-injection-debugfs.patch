@@ -1,0 +1,712 @@
+From: linuxfwtest
+Subject: [PATCH] drm/imagination: TEST ONLY: firmware command injection from debugfs
+
+NOT FOR PRODUCTION. Adds /sys/kernel/debug/dri/N/pvr_test/ (root only):
+
+kccb_inject, one line per write:
+  <command> [key=value ...]   a KCCB command the driver never sends:
+                              slcflushinval, bp, zs_backing, zs_unbacking,
+                              regconfig, hwperf_update, hwperf_ctrl_blks,
+                              hwperf_custom, hwperf_enable_blks, hwperf_da_blks,
+                              coreclk, pdvfs_max, pdvfs_min, os_state,
+                              counter_dump, force_update, notify_woff, phr_cfg,
+                              wdg_cfg, stateflags, osid_prio (and health, logtype)
+  raw <type> [word ...]       any KCCB command type with raw data words
+  ccb ctx=<id> job=<0..3> cmd=<name> [ufo= value= size= type=]
+                              a client CCB command (null, abort, fence, update,
+                              rmw_update, unfenced_update, unfenced_rmw_update,
+                              fence_pr, pre_timestamp, post_timestamp,
+                              fbsc_invalidate, priority, tq_2d, tq_tdm) written
+                              into context <id>'s ring with its scheduler
+                              stopped, kicked, and waited until consumed; fence
+                              and update commands target a scratch UFO page
+  reset hard=<0|1>            pvr_power_reset()
+  stall n=<N>                 the next N KCCB writes skip the MTS doorbell, so
+                              the firmware never sees them (kernel watchdog test)
+  fwccb type=<gpu_restart|unknown|badmagic>
+                              a FWCCB message handled as if the firmware sent it
+A read returns the last command's slot, return flags and result, and the first
+words of the scratch UFO page.
+
+contexts: "<id> <type> <faulty>" for every firmware context.
+
+Commands are filled from the driver's own firmware interface structs
+(pvr_rogue_fwif*.h); the test tool (linuxfwtest groups fwcmd and hwr) only
+writes text lines. pvr_context_lookup_id() is not used: it dereferences a NULL
+entry for an unknown id (it has no caller today).
+
+License: GPL-2.0-only OR MIT, like the driver.
+---
+--- a/drivers/gpu/drm/imagination/Makefile
++++ b/drivers/gpu/drm/imagination/Makefile
+@@ -30,7 +30,8 @@
+ 	pvr_vm_mips.o
+ 
+ powervr-$(CONFIG_DEBUG_FS) += \
+-	pvr_debugfs.o
++	pvr_debugfs.o \
++	pvr_kccb_inject.o
+ 
+ powervr-$(CONFIG_TRACEPOINTS) += \
+ 	pvr_trace_points.o
+--- a/drivers/gpu/drm/imagination/pvr_debugfs.c
++++ b/drivers/gpu/drm/imagination/pvr_debugfs.c
+@@ -5,6 +5,7 @@
+ 
+ #include "pvr_device.h"
+ #include "pvr_fw_trace.h"
++#include "pvr_kccb_inject.h"
+ 
+ #include <linux/dcache.h>
+ #include <linux/debugfs.h>
+@@ -18,6 +19,7 @@
+ 
+ static const struct pvr_debugfs_entry pvr_debugfs_entries[] = {
+ 	{"pvr_fw", pvr_fw_trace_debugfs_init},
++	{"pvr_test", pvr_kccb_inject_debugfs_init},
+ };
+ 
+ void
+--- a/drivers/gpu/drm/imagination/pvr_ccb.c
++++ b/drivers/gpu/drm/imagination/pvr_ccb.c
+@@ -130,6 +130,21 @@
+ 	return false;
+ }
+ 
++/*
++ * TEST ONLY (pvr_kccb_inject.c): while non-zero, each KCCB write skips the MTS
++ * doorbell and decrements it, so the firmware never sees that command.
++ */
++atomic_t pvr_test_kccb_stall = ATOMIC_INIT(0);
++
++static void
++process_fwccb_command(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *cmd);
++
++/* TEST ONLY: handle a FWCCB message as if the firmware had sent it. */
++void pvr_test_fwccb_inject(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *cmd)
++{
++	process_fwccb_command(pvr_dev, cmd);
++}
++
+ static void
+ process_fwccb_command(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *cmd)
+ {
+@@ -290,9 +305,10 @@
+ 	WRITE_ONCE(ctrl->write_offset, new_write_offset);
+ 	pvr_dev->kccb.reserved_count--;
+ 
+-	/* Kick MTS */
+-	pvr_fw_mts_schedule(pvr_dev,
+-			    PVR_FWIF_DM_GP & ~ROGUE_CR_MTS_SCHEDULE_DM_CLRMSK);
++	/* Kick MTS, unless a test asked to leave this command unseen */
++	if (!atomic_add_unless(&pvr_test_kccb_stall, -1, 0))
++		pvr_fw_mts_schedule(pvr_dev,
++				    PVR_FWIF_DM_GP & ~ROGUE_CR_MTS_SCHEDULE_DM_CLRMSK);
+ 
+ out_unlock:
+ 	mutex_unlock(&pvr_ccb->lock);
+--- a/drivers/gpu/drm/imagination/pvr_ccb.h
++++ b/drivers/gpu/drm/imagination/pvr_ccb.h
+@@ -66,6 +66,11 @@
+ int pvr_kccb_wait_for_completion(struct pvr_device *pvr_dev, u32 slot_nr, u32 timeout,
+ 				 u32 *rtn_out);
+ bool pvr_kccb_is_idle(struct pvr_device *pvr_dev);
++
++/* TEST ONLY, see pvr_kccb_inject.c */
++extern atomic_t pvr_test_kccb_stall;
++struct rogue_fwif_fwccb_cmd;
++void pvr_test_fwccb_inject(struct pvr_device *pvr_dev, struct rogue_fwif_fwccb_cmd *cmd);
+ void pvr_kccb_wake_up_waiters(struct pvr_device *pvr_dev);
+ 
+ #endif /* PVR_CCB_H */
+--- a/drivers/gpu/drm/imagination/pvr_device.c
++++ b/drivers/gpu/drm/imagination/pvr_device.c
+@@ -2,6 +2,7 @@
+ /* Copyright (c) 2023 Imagination Technologies Ltd. */
+ 
+ #include "pvr_device.h"
++#include "pvr_kccb_inject.h"
+ #include "pvr_device_info.h"
+ 
+ #include "pvr_fw.h"
+@@ -803,6 +804,7 @@
+ 	 * Deinitialization stages are performed in reverse order compared to
+ 	 * the initialization stages in pvr_device_init().
+ 	 */
++	pvr_kccb_inject_fini(pvr_dev);
+ 	pvr_device_irq_fini(pvr_dev);
+ 	pvr_device_gpu_fini(pvr_dev);
+ }
+--- /dev/null
++++ b/drivers/gpu/drm/imagination/pvr_kccb_inject.c
+@@ -0,0 +1,550 @@
++// SPDX-License-Identifier: GPL-2.0-only OR MIT
++/*
++ * TEST ONLY, never for production: send firmware KCCB commands that the
++ * driver itself never sends, from debugfs, to test how a firmware handles
++ * them (linuxfwtest group fwcmd).
++ *
++ *   /sys/kernel/debug/dri/N/pvr_test/kccb_inject   (root only)
++ *
++ * Write one line:
++ *   "<command> [key=value ...]"    a KCCB command (table below)
++ *   "raw <type> [word ...]"        any KCCB command type, raw data words
++ *   "ccb ctx=<id> job=<0..3> cmd=<name> [key=value ...]"
++ *                                  a client CCB command written into the
++ *                                  ring of context <id> (see the "contexts"
++ *                                  file) and kicked; waits until the
++ *                                  firmware consumed the ring
++ *   "reset hard=<0|1>"             pvr_power_reset()
++ *   "stall n=<N>"                  the next N KCCB writes skip the doorbell:
++ *                                  the firmware never sees them, the kernel
++ *                                  watchdog must notice
++ *   "fwccb type=<gpu_restart|unknown|badmagic>"
++ *                                  a FWCCB message handled as if the firmware
++ *                                  had sent it
++ * KCCB commands are filled from the driver's own firmware interface structs,
++ * sent, and waited for (timeout_ms=, default 1000). The write returns the
++ * length on success, -EINVAL for a bad line, -ETIMEDOUT when the firmware did
++ * not execute or consume the command in time. Reading returns the last
++ * command ("<command> slot=<n> rtn=0x<flags> result=<errno>") and the first
++ * words of the scratch UFO page that the ccb fence/update commands use.
++ *
++ *   /sys/kernel/debug/dri/N/pvr_test/contexts   "<id> <type> <faulty>" per line
++ */
++
++#include "pvr_ccb.h"
++#include "pvr_cccb.h"
++#include "pvr_context.h"
++#include "pvr_device.h"
++#include "pvr_fw.h"
++#include "pvr_gem.h"
++#include "pvr_kccb_inject.h"
++#include "pvr_power.h"
++#include "pvr_queue.h"
++#include "pvr_rogue_fwif.h"
++
++#include <drm/gpu_scheduler.h>
++#include <linux/delay.h>
++#include <linux/seq_file.h>
++#include <linux/xarray.h>
++
++#include <linux/debugfs.h>
++#include <linux/fs.h>
++#include <linux/jiffies.h>
++#include <linux/kernel.h>
++#include <linux/mutex.h>
++#include <linux/slab.h>
++#include <linux/string.h>
++#include <linux/uaccess.h>
++
++#define INJECT_MAX_ARGS 16
++#define INJECT_RAW_WORDS (sizeof(((struct rogue_fwif_kccb_cmd *)0)->cmd_data) / sizeof(u32))
++
++struct inject_args {
++	char *key[INJECT_MAX_ARGS];
++	u64 val[INJECT_MAX_ARGS];
++	bool used[INJECT_MAX_ARGS];
++	u32 n;
++};
++
++/* The value of key=, or def. Every key must be consumed, or the line is refused. */
++static u64 arg(struct inject_args *a, const char *key, u64 def)
++{
++	for (u32 i = 0; i < a->n; i++) {
++		if (!strcmp(a->key[i], key)) {
++			a->used[i] = true;
++			return a->val[i];
++		}
++	}
++	return def;
++}
++
++static void fill_none(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++}
++
++static void fill_slcflushinval(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	struct rogue_fwif_slcflushinvaldata *d = &c->cmd_data.slc_flush_inval_data;
++
++	d->inval = arg(a, "inval", 1);
++	d->dm_context = arg(a, "dm_context", 0);
++	d->context_fw_addr = arg(a, "ctx", 0);
++	d->address = arg(a, "addr", 0);
++	d->size = arg(a, "size", 0);
++}
++
++static void fill_bp(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	struct rogue_fwif_bpdata *d = &c->cmd_data.bp_data;
++
++	d->fw_mem_context_fw_addr = arg(a, "mem_ctx", 0);
++	d->bp_addr = arg(a, "addr", 0);
++	d->bp_handler_addr = arg(a, "handler", 0);
++	d->bp_dm = arg(a, "bp_dm", 0);
++	d->bp_data_flags = arg(a, "flags", 0);
++	d->temp_regs = arg(a, "temp_regs", 0);
++	d->shared_regs = arg(a, "shared_regs", 0);
++	d->dm = arg(a, "dm", 0);
++}
++
++static void fill_zsbuffer(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.zs_buffer_backing_data.zs_buffer_fw_addr = arg(a, "addr", 0);
++	c->cmd_data.zs_buffer_backing_data.done = arg(a, "done", 0);
++}
++
++static void fill_regconfig(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	struct rogue_fwif_regconfig_data *d = &c->cmd_data.reg_config_data;
++
++	d->cmd_type = arg(a, "op", ROGUE_FWIF_REGCFG_CMD_CLEAR);
++	d->reg_config_type = arg(a, "type", ROGUE_FWIF_REG_CFG_TYPE_ALL);
++	d->reg_config.sddr = arg(a, "reg", 0);
++	d->reg_config.mask = arg(a, "mask", 0);
++	d->reg_config.value = arg(a, "value", 0);
++}
++
++static void fill_hwperf_update(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.hw_perf_ctrl.opcode = arg(a, "opcode", ROGUE_FWIF_HWPERF_CTRL_SET);
++	c->cmd_data.hw_perf_ctrl.mask = arg(a, "mask", 0);
++}
++
++static void fill_hwperf_ctrl_blks(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	struct rogue_fwif_hwperf_ctrl_blks *d = &c->cmd_data.hw_perf_ctrl_blks;
++
++	d->enable = arg(a, "enable", 0);
++	d->num_blocks = arg(a, "num", 0);
++	d->block_ids[0] = arg(a, "block", 0);
++}
++
++static void fill_hwperf_custom(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	struct rogue_fwif_hwperf_select_custom_cntrs *d = &c->cmd_data.hw_perf_select_cstm_cntrs;
++
++	d->custom_block = arg(a, "block", 0);
++	d->num_counters = arg(a, "num", 0);
++	d->custom_counter_ids_fw_addr = arg(a, "addr", 0);
++}
++
++static void fill_hwperf_blks(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	/* config_enable_blks and config_da_blks share this layout */
++	c->cmd_data.hw_perf_cfg_enable_blks.num_blocks = arg(a, "num", 0);
++	c->cmd_data.hw_perf_cfg_enable_blks.block_configs_fw_addr = arg(a, "addr", 0);
++}
++
++static void fill_coreclk(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.core_clk_speed_change_data.new_clock_speed = arg(a, "speed", 0);
++}
++
++static void fill_pdvfs_max(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.pdvfs_max_freq_data.max_opp_point = arg(a, "opp", 0);
++}
++
++static void fill_pdvfs_min(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.pdvfs_min_freq_data.min_opp_point = arg(a, "opp", 0);
++}
++
++static void fill_os_state(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.cmd_os_online_state_data.osid = arg(a, "osid", 0);
++	c->cmd_data.cmd_os_online_state_data.new_os_state = arg(a, "state", ROGUE_FWIF_OS_ONLINE);
++}
++
++static void fill_counter_dump(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.counter_dump_config_data.counter_dump_request =
++		arg(a, "req", ROGUE_FWIF_PWR_COUNTER_DUMP_SAMPLE);
++}
++
++static void fill_force_update(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.force_update_data.context_fw_addr = arg(a, "ctx", 0);
++	c->cmd_data.force_update_data.ccb_fence_offset = arg(a, "offset", 0);
++}
++
++static void fill_notify_woff(struct rogue_fwif_kccb_cmd *c, struct inject_args *a)
++{
++	c->cmd_data.write_offset_update_data.context_fw_addr = arg(a, "ctx", 0);
++}
++
++static const struct {
++	const char *name;
++	enum rogue_fwif_kccb_cmd_type type;
++	void (*fill)(struct rogue_fwif_kccb_cmd *c, struct inject_args *a);
++} inject_cmds[] = {
++	{ "slcflushinval", ROGUE_FWIF_KCCB_CMD_SLCFLUSHINVAL, fill_slcflushinval },
++	{ "bp", ROGUE_FWIF_KCCB_CMD_BP, fill_bp },
++	{ "health", ROGUE_FWIF_KCCB_CMD_HEALTH_CHECK, fill_none },
++	{ "logtype", ROGUE_FWIF_KCCB_CMD_LOGTYPE_UPDATE, fill_none },
++	{ "zs_backing", ROGUE_FWIF_KCCB_CMD_ZSBUFFER_BACKING_UPDATE, fill_zsbuffer },
++	{ "zs_unbacking", ROGUE_FWIF_KCCB_CMD_ZSBUFFER_UNBACKING_UPDATE, fill_zsbuffer },
++	{ "regconfig", ROGUE_FWIF_KCCB_CMD_REGCONFIG, fill_regconfig },
++	{ "hwperf_update", ROGUE_FWIF_KCCB_CMD_HWPERF_UPDATE_CONFIG, fill_hwperf_update },
++	{ "hwperf_ctrl_blks", ROGUE_FWIF_KCCB_CMD_HWPERF_CTRL_BLKS, fill_hwperf_ctrl_blks },
++	{ "hwperf_custom", ROGUE_FWIF_KCCB_CMD_HWPERF_SELECT_CUSTOM_CNTRS, fill_hwperf_custom },
++	{ "hwperf_enable_blks", ROGUE_FWIF_KCCB_CMD_HWPERF_CONFIG_ENABLE_BLKS, fill_hwperf_blks },
++	{ "hwperf_da_blks", ROGUE_FWIF_KCCB_CMD_HWPERF_CONFIG_BLKS, fill_hwperf_blks },
++	{ "coreclk", ROGUE_FWIF_KCCB_CMD_CORECLKSPEEDCHANGE, fill_coreclk },
++	{ "pdvfs_max", ROGUE_FWIF_KCCB_CMD_PDVFS_LIMIT_MAX_FREQ, fill_pdvfs_max },
++	{ "pdvfs_min", ROGUE_FWIF_KCCB_CMD_PDVFS_LIMIT_MIN_FREQ, fill_pdvfs_min },
++	{ "os_state", ROGUE_FWIF_KCCB_CMD_OS_ONLINE_STATE_CONFIGURE, fill_os_state },
++	{ "counter_dump", ROGUE_FWIF_KCCB_CMD_COUNTER_DUMP, fill_counter_dump },
++	{ "force_update", ROGUE_FWIF_KCCB_CMD_FORCE_UPDATE, fill_force_update },
++	{ "notify_woff", ROGUE_FWIF_KCCB_CMD_NOTIFY_WRITE_OFFSET_UPDATE, fill_notify_woff },
++	/* these carry no data: the firmware rereads its runtime configuration */
++	{ "phr_cfg", ROGUE_FWIF_KCCB_CMD_PHR_CFG, fill_none },
++	{ "wdg_cfg", ROGUE_FWIF_KCCB_CMD_WDG_CFG, fill_none },
++	{ "stateflags", ROGUE_FWIF_KCCB_CMD_STATEFLAGS_CTRL, fill_none },
++	{ "osid_prio", ROGUE_FWIF_KCCB_CMD_OSID_PRIORITY_CHANGE, fill_none },
++};
++
++static DEFINE_MUTEX(inject_lock);
++static char inject_last[128];
++
++/* A scratch page of UFOs for the ccb fence and update commands (one device). */
++static struct pvr_fw_object *scratch_obj;
++static u32 *scratch_map;
++static struct pvr_device *scratch_dev;
++
++static int scratch_get(struct pvr_device *pvr_dev, u32 *fw_addr)
++{
++	if (!scratch_obj) {
++		scratch_map = pvr_fw_object_create_and_map(pvr_dev, PAGE_SIZE, PVR_BO_FW_FLAGS_DEVICE_UNCACHED,
++							   NULL, NULL, &scratch_obj);
++		if (IS_ERR(scratch_map)) {
++			int err = PTR_ERR(scratch_map);
++
++			scratch_map = NULL;
++			scratch_obj = NULL;
++			return err;
++		}
++		memset(scratch_map, 0, PAGE_SIZE);
++		scratch_dev = pvr_dev;
++	}
++	pvr_fw_object_get_fw_addr(scratch_obj, fw_addr);
++	return 0;
++}
++
++void pvr_kccb_inject_fini(struct pvr_device *pvr_dev)
++{
++	mutex_lock(&inject_lock);
++	if (scratch_obj && scratch_dev == pvr_dev) {
++		pvr_fw_object_unmap_and_destroy(scratch_obj);
++		scratch_obj = NULL;
++		scratch_map = NULL;
++	}
++	mutex_unlock(&inject_lock);
++}
++
++/* ------------------------------------------------------------ client CCB commands */
++static const struct {
++	const char *name;
++	u32 type;
++	u32 payload;    /* default payload size in bytes */
++	bool ufo;       /* the payload is one UFO in the scratch page */
++} ccb_cmds[] = {
++	{ "null", ROGUE_FWIF_CCB_CMD_TYPE_NULL, 0, false },
++	{ "abort", ROGUE_FWIF_CCB_CMD_TYPE_ABORT, 0, false },
++	{ "fence", ROGUE_FWIF_CCB_CMD_TYPE_FENCE, sizeof(struct rogue_fwif_ufo), true },
++	{ "update", ROGUE_FWIF_CCB_CMD_TYPE_UPDATE, sizeof(struct rogue_fwif_ufo), true },
++	{ "rmw_update", ROGUE_FWIF_CCB_CMD_TYPE_RMW_UPDATE, sizeof(struct rogue_fwif_ufo), true },
++	{ "unfenced_update", ROGUE_FWIF_CCB_CMD_TYPE_UNFENCED_UPDATE, sizeof(struct rogue_fwif_ufo), true },
++	{ "unfenced_rmw_update", ROGUE_FWIF_CCB_CMD_TYPE_UNFENCED_RMW_UPDATE, sizeof(struct rogue_fwif_ufo), true },
++	{ "fence_pr", ROGUE_FWIF_CCB_CMD_TYPE_FENCE_PR, sizeof(struct rogue_fwif_ufo), true },
++	{ "pre_timestamp", ROGUE_FWIF_CCB_CMD_TYPE_PRE_TIMESTAMP, 8, false },
++	{ "post_timestamp", ROGUE_FWIF_CCB_CMD_TYPE_POST_TIMESTAMP, 8, false },
++	{ "fbsc_invalidate", ROGUE_FWIF_CCB_CMD_TYPE_FBSC_INVALIDATE, 8, false },
++	{ "priority", ROGUE_FWIF_CCB_CMD_TYPE_PRIORITY, 8, false },
++	{ "tq_2d", ROGUE_FWIF_CCB_CMD_TYPE_TQ_2D, 64, false },
++	{ "tq_tdm", ROGUE_FWIF_CCB_CMD_TYPE_TQ_TDM, 64, false },
++};
++
++static struct pvr_context *ctx_lookup(struct pvr_device *pvr_dev, u32 id)
++{
++	struct pvr_context *ctx;
++
++	/* pvr_context_lookup_id() dereferences a NULL entry: check it here */
++	xa_lock(&pvr_dev->ctx_ids);
++	ctx = xa_load(&pvr_dev->ctx_ids, id);
++	if (ctx && !kref_get_unless_zero(&ctx->ref_count))
++		ctx = NULL;
++	xa_unlock(&pvr_dev->ctx_ids);
++	return ctx;
++}
++
++static int inject_ccb(struct pvr_device *pvr_dev, struct inject_args *a, u32 timeout_ms)
++{
++	const u32 id = arg(a, "ctx", 0), job = arg(a, "job", DRM_PVR_JOB_TYPE_COMPUTE);
++	const u32 which = arg(a, "cmd", ~0u), ufo_idx = arg(a, "ufo", 0);
++	struct pvr_context *ctx;
++	struct pvr_queue *queue;
++	u8 payload[256] = {};
++	u32 type, size, fw_addr = 0;
++	unsigned long end;
++	int err = 0;
++
++	if (which >= ARRAY_SIZE(ccb_cmds))
++		return -EINVAL;
++	type = arg(a, "type", ccb_cmds[which].type);
++	size = arg(a, "size", ccb_cmds[which].payload);
++	if (size > sizeof(payload) || ufo_idx >= PAGE_SIZE / sizeof(u32))
++		return -EINVAL;
++	if (ccb_cmds[which].ufo) {
++		struct rogue_fwif_ufo *u = (void *)payload;
++
++		err = scratch_get(pvr_dev, &fw_addr);
++		if (err)
++			return err;
++		u->addr = fw_addr + ufo_idx * sizeof(u32);
++		u->value = arg(a, "value", 1);
++	}
++	ctx = ctx_lookup(pvr_dev, id);
++	if (!ctx)
++		return -ENOENT;
++	queue = pvr_context_get_queue_for_job(ctx, job);
++	if (!queue) {
++		pvr_context_put(ctx);
++		return -EINVAL;
++	}
++	/* the queue's scheduler writes this ring from run_job: keep it out meanwhile */
++	drm_sched_wqueue_stop(&queue->scheduler);
++	if (!pvr_cccb_cmdseq_fits(&queue->cccb, pvr_cccb_get_size_of_cmd_with_hdr(ALIGN(size, 8)))) {
++		err = -ENOSPC;
++	} else {
++		pvr_cccb_write_command_with_header(&queue->cccb, type, ALIGN(size, 8), payload, 0, 0);
++		pvr_cccb_send_kccb_kick(pvr_dev, &queue->cccb,
++					pvr_context_get_fw_addr(ctx) + queue->ctx_offset, NULL);
++		/* consumed: the firmware's read offset caught up with the write offset */
++		end = jiffies + msecs_to_jiffies(timeout_ms);
++		while (READ_ONCE(queue->cccb.ctrl->read_offset) != queue->cccb.write_offset) {
++			if (time_after(jiffies, end)) {
++				err = -ETIMEDOUT;
++				break;
++			}
++			usleep_range(500, 1000);
++		}
++	}
++	drm_sched_wqueue_start(&queue->scheduler);
++	pvr_context_put(ctx);
++	return err;
++}
++
++static int inject_fwccb(struct pvr_device *pvr_dev, struct inject_args *a)
++{
++	struct rogue_fwif_fwccb_cmd cmd = {};
++
++	switch (arg(a, "type", 0)) {
++	case 0: /* gpu_restart */
++		cmd.cmd_type = ROGUE_FWIF_FWCCB_CMD_REQUEST_GPU_RESTART;
++		break;
++	case 1: /* unknown */
++		cmd.cmd_type = 250U | ROGUE_CMD_MAGIC_DWORD_SHIFTED;
++		break;
++	case 2: /* badmagic */
++		cmd.cmd_type = 0x12345678;
++		break;
++	default:
++		return -EINVAL;
++	}
++	pvr_test_fwccb_inject(pvr_dev, &cmd);
++	return 0;
++}
++
++/* Map the words of "ccb cmd=<name>" and "fwccb type=<name>" to numbers. */
++static int name_to_number(char *tok)
++{
++	static const char *const fw[] = { "gpu_restart", "unknown", "badmagic" };
++	char *eq = strchr(tok, '=');
++	char num[16];
++
++	if (!eq)
++		return 0;
++	if (!strncmp(tok, "cmd=", 4)) {
++		for (size_t i = 0; i < ARRAY_SIZE(ccb_cmds); i++)
++			if (!strcmp(eq + 1, ccb_cmds[i].name)) {
++				snprintf(num, sizeof(num), "%zu", i);
++				strcpy(eq + 1, num);    /* never longer than the name */
++				return 0;
++			}
++	} else if (!strncmp(tok, "type=", 5)) {
++		for (size_t i = 0; i < ARRAY_SIZE(fw); i++)
++			if (!strcmp(eq + 1, fw[i])) {
++				snprintf(num, sizeof(num), "%zu", i);
++				strcpy(eq + 1, num);
++				return 0;
++			}
++	}
++	return 0;
++}
++
++static int inject_line(struct pvr_device *pvr_dev, char *line, const char **name_out)
++{
++	struct rogue_fwif_kccb_cmd cmd = {};
++	struct inject_args a = {};
++	char *tok, *name;
++	u32 timeout_ms, slot = 0, rtn = 0;
++	int err;
++
++	name = strsep(&line, " \t\n");
++	if (!name || !*name)
++		return -EINVAL;
++	*name_out = name;
++	if (!strcmp(name, "raw")) {
++		u32 *w = (u32 *)&cmd.cmd_data;
++		u64 v;
++		u32 n = 0;
++
++		tok = strsep(&line, " \t\n");
++		if (!tok || kstrtou64(tok, 0, &v))
++			return -EINVAL;
++		cmd.cmd_type = (u32)v;
++		while ((tok = strsep(&line, " \t\n"))) {
++			if (!*tok)
++				continue;
++			if (n >= INJECT_RAW_WORDS || kstrtou64(tok, 0, &v))
++				return -EINVAL;
++			w[n++] = (u32)v;
++		}
++		timeout_ms = 1000;
++	} else {
++		size_t i;
++
++		while ((tok = strsep(&line, " \t\n"))) {
++			char *eq;
++
++			if (!*tok)
++				continue;
++			name_to_number(tok);
++			eq = strchr(tok, '=');
++			if (!eq || a.n >= INJECT_MAX_ARGS)
++				return -EINVAL;
++			*eq = 0;
++			a.key[a.n] = tok;
++			if (kstrtou64(eq + 1, 0, &a.val[a.n]))
++				return -EINVAL;
++			a.n++;
++		}
++		if (!strcmp(name, "ccb") || !strcmp(name, "reset") || !strcmp(name, "stall") ||
++		    !strcmp(name, "fwccb")) {
++			timeout_ms = arg(&a, "timeout_ms", 1000);
++			if (!strcmp(name, "ccb"))
++				err = inject_ccb(pvr_dev, &a, timeout_ms);
++			else if (!strcmp(name, "reset"))
++				err = pvr_power_reset(pvr_dev, arg(&a, "hard", 0));
++			else if (!strcmp(name, "stall"))
++				atomic_set(&pvr_test_kccb_stall, (int)arg(&a, "n", 1));
++			else
++				err = inject_fwccb(pvr_dev, &a);
++			for (u32 k = 0; k < a.n && !err; k++)
++				if (!a.used[k])
++					err = -EINVAL;
++			scnprintf(inject_last, sizeof(inject_last), "%s slot=0 rtn=0x0 result=%d\n", name, err);
++			return err;
++		}
++		for (i = 0; i < ARRAY_SIZE(inject_cmds); i++)
++			if (!strcmp(name, inject_cmds[i].name))
++				break;
++		if (i == ARRAY_SIZE(inject_cmds))
++			return -EINVAL;
++		cmd.cmd_type = inject_cmds[i].type;
++		inject_cmds[i].fill(&cmd, &a);
++		timeout_ms = arg(&a, "timeout_ms", 1000);
++		for (u32 k = 0; k < a.n; k++)
++			if (!a.used[k])
++				return -EINVAL;
++	}
++	err = pvr_kccb_send_cmd(pvr_dev, &cmd, &slot);
++	if (!err)
++		err = pvr_kccb_wait_for_completion(pvr_dev, slot, msecs_to_jiffies(timeout_ms), &rtn);
++	scnprintf(inject_last, sizeof(inject_last), "%s slot=%u rtn=0x%x result=%d\n", name, slot, rtn, err);
++	return err;
++}
++
++static ssize_t inject_write(struct file *file, const char __user *ubuf, size_t len, loff_t *ppos)
++{
++	struct pvr_device *pvr_dev = file->private_data;
++	const char *name = "";
++	char *buf;
++	int err;
++
++	if (len > 512)
++		return -E2BIG;
++	buf = memdup_user_nul(ubuf, len);
++	if (IS_ERR(buf))
++		return PTR_ERR(buf);
++	mutex_lock(&inject_lock);
++	err = inject_line(pvr_dev, buf, &name);
++	if (err == -EINVAL)
++		scnprintf(inject_last, sizeof(inject_last), "%s slot=0 rtn=0x0 result=%d\n", name, err);
++	mutex_unlock(&inject_lock);
++	kfree(buf);
++	return err ? err : (ssize_t)len;
++}
++
++static ssize_t inject_read(struct file *file, char __user *ubuf, size_t len, loff_t *ppos)
++{
++	char copy[sizeof(inject_last) + 128];
++	size_t n;
++
++	mutex_lock(&inject_lock);
++	n = scnprintf(copy, sizeof(copy), "%s", inject_last);
++	if (scratch_map)
++		n += scnprintf(copy + n, sizeof(copy) - n, "ufo 0x%x 0x%x 0x%x 0x%x\n", READ_ONCE(scratch_map[0]),
++			       READ_ONCE(scratch_map[1]), READ_ONCE(scratch_map[2]), READ_ONCE(scratch_map[3]));
++	mutex_unlock(&inject_lock);
++	return simple_read_from_buffer(ubuf, len, ppos, copy, n);
++}
++
++static int contexts_show(struct seq_file *m, void *unused)
++{
++	struct pvr_device *pvr_dev = m->private;
++	struct pvr_context *ctx;
++	unsigned long id;
++
++	xa_lock(&pvr_dev->ctx_ids);
++	xa_for_each(&pvr_dev->ctx_ids, id, ctx)
++		seq_printf(m, "%lu %u %d\n", id, ctx->type, atomic_read(&ctx->faulty));
++	xa_unlock(&pvr_dev->ctx_ids);
++	return 0;
++}
++DEFINE_SHOW_ATTRIBUTE(contexts);
++
++static const struct file_operations pvr_kccb_inject_fops = {
++	.owner = THIS_MODULE,
++	.open = simple_open,
++	.write = inject_write,
++	.read = inject_read,
++	.llseek = default_llseek,
++};
++
++void pvr_kccb_inject_debugfs_init(struct pvr_device *pvr_dev, struct dentry *dir)
++{
++	debugfs_create_file("kccb_inject", 0600, dir, pvr_dev, &pvr_kccb_inject_fops);
++	debugfs_create_file("contexts", 0400, dir, pvr_dev, &contexts_fops);
++}
+--- /dev/null
++++ b/drivers/gpu/drm/imagination/pvr_kccb_inject.h
+@@ -0,0 +1,17 @@
++/* SPDX-License-Identifier: GPL-2.0-only OR MIT */
++/* TEST ONLY: debugfs injection of firmware commands (pvr_kccb_inject.c). */
++
++#ifndef PVR_KCCB_INJECT_H
++#define PVR_KCCB_INJECT_H
++
++struct dentry;
++struct pvr_device;
++
++#if defined(CONFIG_DEBUG_FS)
++void pvr_kccb_inject_debugfs_init(struct pvr_device *pvr_dev, struct dentry *dir);
++void pvr_kccb_inject_fini(struct pvr_device *pvr_dev);
++#else
++static inline void pvr_kccb_inject_fini(struct pvr_device *pvr_dev) {}
++#endif
++
++#endif /* PVR_KCCB_INJECT_H */

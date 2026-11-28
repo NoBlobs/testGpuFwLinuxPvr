@@ -1,0 +1,30 @@
+From: linuxfwtest
+Subject: [PATCH] TEST BUILD ONLY: request a GPU restart before every recovery
+
+hwr_recover() first sends FWCCB REQUEST_GPU_RESTART, as a firmware that
+gives up on a recovery would; the recovery then goes on. The kernel answers
+with a GPU reset. Used by linuxfwtest hwr-* with this firmware (plan step 4.2).
+
+Off by default: only `make EXP="-DTEST_FW_GPU_RESTART_ON_HWR"` builds it (rebuild with -B). Never
+ship a firmware built with it. Written by the test-tooling team from this
+firmware's own source; nothing comes from the manufacturer's firmware.
+---
+--- a/src/hwr.c
++++ b/src/hwr.c
+@@ -89,4 +89,16 @@
+ void hwr_recover(uint32_t reason, uint64_t mmu_status, uint64_t req_status)
+ {
++#ifdef TEST_FW_GPU_RESTART_ON_HWR
++	/*
++	 * TEST BUILD (linuxfwtest hwr-* with this firmware): before every
++	 * recovery, ask the host for a full GPU restart, as a firmware that
++	 * gives up on a recovery would. The recovery then goes on as usual.
++	 */
++	{
++		struct fwccb_cmd restart = { .cmd_type = ROGUE_CMD_MAGIC(FWCCB_REQUEST_GPU_RESTART) };
++
++		fwccb_send(&restart);
++	}
++#endif
+ 	uint32_t busy = 0;
+ 	uint32_t ev = cr_read32(CR_EVENT_STATUS);

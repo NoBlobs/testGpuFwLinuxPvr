@@ -1,0 +1,27 @@
+From: linuxfwtest
+Subject: [PATCH] TEST BUILD ONLY: no lockup detection
+
+hwr_watchdog() returns at once: a job that never ends is not recovered by
+the firmware, so the kernel's drm_sched timeout (60 s) must end it and mark
+the context faulty. Page faults are still recovered. Used by linuxfwtest
+ctx-faulty and rec-hang (plan steps 3.4 and 3.5).
+
+Off by default: only `make EXP="-DTEST_FW_NO_LOCKUP_DETECT"` builds it (rebuild with -B). Never
+ship a firmware built with it. Written by the test-tooling team from this
+firmware's own source; nothing comes from the manufacturer's firmware.
+---
+--- a/src/hwr.c
++++ b/src/hwr.c
+@@ -256,4 +256,12 @@
+ void hwr_watchdog(void)
+ {
++#ifdef TEST_FW_NO_LOCKUP_DETECT
++	/*
++	 * TEST BUILD (linuxfwtest ctx-faulty, rec-hang): no lockup detection,
++	 * so a job that never ends is ended by the host's scheduler timeout.
++	 * Page faults are still recovered.
++	 */
++	return;
++#endif
+ 	uint64_t now = gpu_timer();
+ 

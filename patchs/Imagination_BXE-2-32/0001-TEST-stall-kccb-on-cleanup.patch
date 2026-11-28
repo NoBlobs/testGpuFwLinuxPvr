@@ -1,0 +1,34 @@
+From: linuxfwtest
+Subject: [PATCH] TEST BUILD ONLY: stop reading the KCCB at the first CLEANUP
+
+From the first CLEANUP command on, kccb_process() stops reading the KCCB,
+as a hung firmware would. Used by linuxfwtest fw-stall (plan step 6.4): the
+kernel watchdog must log "FW stalled" and reset the GPU.
+
+Off by default: only `make EXP="-DTEST_FW_STALL_ON_CLEANUP"` builds it (rebuild with -B). Never
+ship a firmware built with it. Written by the test-tooling team from this
+firmware's own source; nothing comes from the manufacturer's firmware.
+---
+--- a/src/kccb.c
++++ b/src/kccb.c
+@@ -173,6 +173,20 @@
+ 			(const struct kccb_cmd *)(g.kccb + idx * sizeof(struct kccb_cmd));
+ 		uint32_t rtn;
+ 
++#ifdef TEST_FW_STALL_ON_CLEANUP
++		/*
++		 * TEST BUILD (linuxfwtest fw-stall): from the first CLEANUP
++		 * command on, stop reading the KCCB, as a firmware that hangs
++		 * would. The host's watchdog must notice and reset the GPU.
++		 */
++		static bool test_stalled;
++
++		if (cmd->cmd_type == ROGUE_CMD_MAGIC(KCCB_CLEANUP))
++			test_stalled = true;
++		if (test_stalled)
++			break;
++#endif
++
+ 		TRACE(SFID_MTS_19, idx, cmd->cmd_type, 0);
+ 		rtn = kccb_handle(cmd);
+ 		TRACE(SFID_MTS_17, idx, rtn);

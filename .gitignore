@@ -1,0 +1,6 @@
+build*/
+*.lfwt
+*.lfwt.mask
+*.hash
+out/
+artifacts/
