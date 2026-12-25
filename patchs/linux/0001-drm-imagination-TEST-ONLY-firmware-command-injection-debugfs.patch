@@ -139,7 +139,7 @@ License: GPL-2.0-only OR MIT, like the driver.
  }
 --- /dev/null
 +++ b/drivers/gpu/drm/imagination/pvr_kccb_inject.c
-@@ -0,0 +1,550 @@
+@@ -0,0 +1,555 @@
 +// SPDX-License-Identifier: GPL-2.0-only OR MIT
 +/*
 + * TEST ONLY, never for production: send firmware KCCB commands that the
@@ -397,6 +397,11 @@ License: GPL-2.0-only OR MIT, like the driver.
 +{
 +	mutex_lock(&inject_lock);
 +	if (scratch_obj && scratch_dev == pvr_dev) {
++		/*
++		 * The GPU is off already. An MMU flush would fail, then reset a GPU
++		 * without power, which hangs the machine.
++		 */
++		WRITE_ONCE(pvr_dev->fw_dev.initialised, false);
 +		pvr_fw_object_unmap_and_destroy(scratch_obj);
 +		scratch_obj = NULL;
 +		scratch_map = NULL;

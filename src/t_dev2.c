@@ -232,6 +232,11 @@ enum result t_fw_stall(struct dev *d, const struct opts *o, struct report *r)
 		reload_with(d, orig);
 		return R_PASS;
 	}
+	/*
+	 * Keep the GPU on: the watchdog only looks while it is in use. Otherwise the
+	 * autosuspend fails first, and the driver recovers from that on the next use.
+	 */
+	dev_power_write(d->path, "control", "on");
 	const bool follow = kmsg_follow_open(&kf) == 0;
 	uint32_t vm, h;
 

@@ -446,7 +446,8 @@ enum result t_fuzz_stream(struct dev *d, const struct opts *o, struct report *r)
 		ro.mutate_regs = ro.mutate_flags = ro.mutate_ctx = true;
 		ro.mutate_rate = 5;
 		ro.no_compare = true;
-		ro.timeout_s = OPT(o->timeout_s, 30u);
+		/* the driver ends a long job after 30 s: wait for longer than that */
+		ro.timeout_s = o->timeout_s > 60 ? o->timeout_s : 60;
 		enum result res = replay_file(d->path, o->rec, &ro, &st);
 
 		muts += st.mutations;

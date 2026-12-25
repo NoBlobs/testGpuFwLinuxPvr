@@ -265,6 +265,7 @@ struct rp {
 	uint32_t trace_flip;
 	uint32_t churn_slot;
 	bool stop;
+	bool refused;           /* a lost context refused a submission: its fences never come */
 };
 
 static constexpr uint32_t MISSING = 0xdead0000u;
@@ -288,6 +289,16 @@ static void cmp_ret(struct rp *p, int32_t rec, int got, const char *what)
 {
 	if ((rec == 0) == (got == 0))
 		return;
+	if (rec == 0 && got == -EIO && strcmp(what, "SUBMIT_JOBS") == 0)
+		p->refused = true;
+	if (p->refused) {
+		/* what a lost context leaves behind is a job error, not a wrong ioctl */
+		p->res = result_worse(p->res, R_JOBERR);
+		if (say(p))
+			fprintf(stderr, "  record %llu: %s after a lost context: %s\n",
+				(unsigned long long)p->recno, what, errname(got));
+		return;
+	}
 	p->st->ioctl_mismatch++;
 	p->res = result_worse(p->res, R_FAIL);
 	if (say(p))
@@ -854,6 +865,16 @@ static void do_wait(struct rp *p, struct rfd *f, const struct rec_wait *w)
 		return;         /* a poll that timed out in the recording */
 	if (p->ro->no_wait) {
 		p->st->skipped_waits++;
+		return;
+	}
+	if (p->refused) {
+		/* some of the fences never come. Every job that was accepted must end */
+		if (drain(p) == R_TIMEOUT) {
+			p->stop = true;
+			if (say(p))
+				fprintf(stderr, "  record %llu: an accepted job did not end in %u s\n",
+					(unsigned long long)p->recno, OPT(p->ro->timeout_s, 30u));
+		}
 		return;
 	}
 	const uint32_t *hs = (const void *)(w + 1);
