@@ -10,7 +10,7 @@ is not in ``all``, sends the others, and puts the scheduler of the firmware in s
 kernel never makes.
 
 The tests need two test-only patches of the kernel driver, and are skipped without them: see
-``patchs/linux/``. testGpuFwLinuxPvr only writes lines of text, such as ``slcflushinval
+:doc:`patches`. testGpuFwLinuxPvr only writes lines of text, such as ``slcflushinval
 inval=1``, to a debugfs file. The kernel builds the command, so this program contains no
 firmware structure.
 
