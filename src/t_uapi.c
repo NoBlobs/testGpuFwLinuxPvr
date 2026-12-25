@@ -785,17 +785,20 @@ enum result t_submit_inval(struct dev *d, const struct opts *o, struct report *r
 		sa.jobs.array = 16;
 		sa.jobs.stride = sizeof(j[0]);
 		EXPECT_ERR(r, xioctl(d->fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &sa), EFAULT);
-		/* a larger stride with a non-zero tail */
-		static uint8_t big[2][sizeof(struct drm_pvr_job) + 8];
+		/*
+		 * a larger stride with a non-zero tail, far past the end of the
+		 * structure: newer drivers have more fields than this header
+		 */
+		static uint8_t big[2][sizeof(struct drm_pvr_job) + 256];
 
 		memset(big, 0, sizeof(big));
 		memcpy(big[0], &guard, sizeof(guard));
-		big[0][sizeof(struct drm_pvr_job)] = 1;
+		big[0][sizeof(big[0]) - 1] = 1;
 		sa.jobs = (struct drm_pvr_obj_array){ .stride = sizeof(big[0]), .count = 1,
 						      .array = (uint64_t)(uintptr_t)big };
 		EXPECT_ERR(r, xioctl(d->fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &sa), E2BIG);
 		/* a larger stride with a zero tail is accepted (and the guard faults) */
-		big[0][sizeof(struct drm_pvr_job)] = 0;
+		big[0][sizeof(big[0]) - 1] = 0;
 		EXPECT_ERR(r, xioctl(d->fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &sa), EFAULT);
 	}
 

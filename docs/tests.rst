@@ -224,7 +224,7 @@ Not in ``all``. Jobs with all-zero registers, which fault or hang, and what the 
    * - ``job-timestamp``
      - needs a driver and a firmware with job timestamps (1.2, ``patchs-vk1.4/03-job-timestamp``): written at both ends of pages and of the buffer, between the CPU times before and after the job, increasing, also after a runtime suspend, with nothing written beside them; the job also ends when the address is unmapped or protected; bad addresses are refused
    * - ``hwr-matrix``
-     - needs ``--rec``: an all-zero job of each type (compute, geometry, fragment, transfer) while a replay runs in another process, with the recorded free lists and with ``--shrink-freelists`` (grown lists reconstructed after the reset). The guilty job must end; the replay must give the recorded pages
+     - needs ``--rec``: an all-zero job of each type (compute, geometry, fragment, transfer) while a replay runs in another process, with the recorded free lists and with ``--shrink-freelists`` (grown lists reconstructed after the reset). The guilty job must end. The replay must give the recorded pages, or a job error when the reset took its render too; wrong pages without an error fail
    * - ``rec-hang``
      - needs ``--rec`` of a faulting or endless job (testGpuFwVulkan ``hwr-lockup``, ``hwr-fault``, ``hwr-frag``, ``hwr-3d-fault``): the replay must end, and the detail gives the time of each recovery event in the kernel log (firmware context reset, kernel watchdog, ``drm_sched`` timeout, page fault, device lost)
 
@@ -246,7 +246,7 @@ Not in ``all``.
    * - ``sys-suspend``
      - suspend to RAM with ``rtcwake -m mem`` (``-n`` seconds, default 5): with live objects, right after a burst of context cleanups, and during a replay (``--rec``). The objects and the replay must survive
    * - ``dev-unbind``
-     - the driver unbound with live objects (and a replay running when ``--rec``); every ioctl on the old fd fails; bound again; health check
+     - the driver unbound with live objects (and a replay running when ``--rec``); every ioctl on the old fd fails and the replay ends; bound again; health check. Needs ``patchs-bug-fix/08-unbind-while-in-use`` of Imagination_Rogue: mainline frees what the open files still use, which can crash the kernel
    * - ``dev-reload``
      - ``modprobe -r`` refused with an fd open, then N reloads (``-n``, default 3), each with a health check
 

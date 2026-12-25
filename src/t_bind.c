@@ -580,6 +580,8 @@ enum result t_bind_gate(struct dev *d, const struct opts *o, struct report *r)
 	close(fd);
 	snprintf(r->detail, sizeof(r->detail), "5 binds behind a hang (%u seen waiting), 1 cancelled, fd closed, process killed%s",
 		 pending, ts ? "" : "; NO timestamps: contents not checked");
+	/* the jobs of the children still hang: their reset may take a render of ours too (hwr-matrix) */
+	usleep(1000 * 1000);
 	dev_health(d, o, r, "binds behind a hang");
 	return R_PASS;
 }

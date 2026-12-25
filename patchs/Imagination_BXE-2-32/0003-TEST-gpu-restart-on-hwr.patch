@@ -1,9 +1,10 @@
 From: linuxfwtest
-Subject: [PATCH] TEST BUILD ONLY: request a GPU restart before every recovery
+Subject: [PATCH] TEST BUILD ONLY: every recovery fails, and asks for a GPU restart
 
-hwr_recover() first sends FWCCB REQUEST_GPU_RESTART, as a firmware that
-gives up on a recovery would; the recovery then goes on. The kernel answers
-with a GPU reset. Used by linuxfwtest hwr-* with this firmware (plan step 4.2).
+hwr_recover() resets the GPU as usual, but counts the reset as failed. The
+firmware then ends the recovery, starts nothing new and sends FWCCB
+REQUEST_GPU_RESTART once. The kernel answers with a GPU reset, and the commands
+that waited run after it. Used by linuxfwtest hwr-* with this firmware (plan step 4.2).
 
 Off by default: only `make EXP="-DTEST_FW_GPU_RESTART_ON_HWR"` builds it (rebuild with -B). Never
 ship a firmware built with it. Written by the test-tooling team from this
@@ -11,20 +12,18 @@ firmware's own source; nothing comes from the manufacturer's firmware.
 ---
 --- a/src/hwr.c
 +++ b/src/hwr.c
-@@ -89,4 +89,16 @@
- void hwr_recover(uint32_t reason, uint64_t mmu_status, uint64_t req_status)
- {
+@@ -128,6 +128,14 @@
+ 	/* 2-5. quiesce, soft reset and re-initialise the GPU (per BVNC, seq.c) */
+ 	if (!bvnc_hwr_reset())
+ 		g.fault = true;         /* the host is asked for a restart at the end (Q55) */
 +#ifdef TEST_FW_GPU_RESTART_ON_HWR
 +	/*
-+	 * TEST BUILD (linuxfwtest hwr-* with this firmware): before every
-+	 * recovery, ask the host for a full GPU restart, as a firmware that
-+	 * gives up on a recovery would. The recovery then goes on as usual.
++	 * TEST BUILD (linuxfwtest hwr-* with this firmware): count every reset
++	 * as failed, although it worked, so that the host is asked for a full
++	 * GPU restart.
 +	 */
-+	{
-+		struct fwccb_cmd restart = { .cmd_type = ROGUE_CMD_MAGIC(FWCCB_REQUEST_GPU_RESTART) };
-+
-+		fwccb_send(&restart);
-+	}
++	g.fault = true;
 +#endif
- 	uint32_t busy = 0;
- 	uint32_t ev = cr_read32(CR_EVENT_STATUS);
+ 	bif_rebuild();
+ 
+ 	/* PM allocation and deallocation unpaused */

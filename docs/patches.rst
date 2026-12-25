@@ -32,8 +32,7 @@ Then build ``powervr.ko`` again. The patches are GPL-2.0-only.
      - Power requests, MMU cache flags, cleanup, forced updates, sync checkpoints, and the file ``queues``
      - The scheduler tests of :doc:`firmware-commands`
 
-They compile on Linux 7.4 with the patches of Imagination_Rogue. The tests that use ``0002`` have not run on a
-board yet.
+They apply on Linux 7.4 with all of the patches of Imagination_Rogue.
 
 Other tests need patches of
 `Imagination_Rogue <https://github.com/NoBlobs/Imagination_Rogue>`__ that are for production:
@@ -52,6 +51,10 @@ Other tests need patches of
      - ``vm-bind``, ``bind-race``, ``bind-gate``
    * - ``patchs-bug-fix/06-power-between-geometry-and-fragment``
      - ``geom-hold``, ``rec-gap``
+   * - ``patchs-bug-fix/08-unbind-while-in-use``
+     - ``dev-unbind``
+   * - ``patchs-bug-fix/09-hard-reset-of-a-hung-gpu``, ``patchs-bug-fix/10-irq-handler-waits-for-suspend``
+     - ``null-*`` and ``hwr-*`` with ``TEST_FW_GPU_RESTART_ON_HWR``
 
 Firmware
 ========
@@ -80,7 +83,7 @@ Put the file in a folder of its own, ``<dir>/powervr/rogue_36.29.52.182_v1.fw``.
      - never finds a lockup; page faults are still recovered
      - ``ctx-faulty`` and ``rec-hang``, to see the timeout of the kernel
    * - ``TEST_FW_GPU_RESTART_ON_HWR``
-     - asks for a GPU restart before every recovery
+     - every recovery fails and asks for a GPU restart
      - ``null-*`` and ``hwr-*``
 
-These patches were made for an older source tree, and may need changes to apply to the present one.
+They apply to the firmware of 2026-12-25.

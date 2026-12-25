@@ -485,8 +485,19 @@ static double foreground(struct dev *d, const struct opts *o, struct report *r, 
 	struct replay_opts ro = { .timeout_s = o->timeout_s, .verbose = o->verbose, .prio_override = prio,
 				  .mask = replay_default_mask(o->rec) };
 	struct replay_stats st = { 0 };
-	enum result res = replay_file(d->path, o->rec, &ro, &st);
+	enum result res;
 
+	/*
+	 * The background unmaps memory that its jobs still use, since it skips the
+	 * waits. The reset after such a page fault can take a job of this replay
+	 * too, which is then told (EIO): start again.
+	 */
+	for (uint32_t i = 0; i < 20; i++) {
+		st = (struct replay_stats){ 0 };
+		res = replay_file(d->path, o->rec, &ro, &st);
+		if (res != R_JOBERR)
+			break;
+	}
 	EXPECT(r, res == R_PASS, "%s: %s", what, result_name(res));
 	return st.lat_waits ? (double)st.lat_ns / (double)st.lat_waits / 1e6 : 0;
 }

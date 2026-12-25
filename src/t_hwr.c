@@ -40,8 +40,8 @@ static pid_t replay_child(struct dev *d, const struct opts *o, const struct repl
 	return pid;
 }
 
-/* Wait for a replay_child; a check that it passed. */
-static void replay_child_check(struct report *r, pid_t pid, const char *what)
+/* Wait for a replay_child; a check that it passed, or with lost_ok that it reported its lost jobs. */
+static void replay_child_check(struct report *r, pid_t pid, const char *what, bool lost_ok)
 {
 	int s = 0;
 
@@ -57,7 +57,11 @@ static void replay_child_check(struct report *r, pid_t pid, const char *what)
 	}
 	enum result res = (enum result)WEXITSTATUS(s);
 
-	if (res != R_PASS)
+	/*
+	 * A reset also loses the innocent jobs that run at that moment, or whose
+	 * geometry was done: fine when the replay is told (EIO), never in silence.
+	 */
+	if (res != R_PASS && !(lost_ok && res == R_JOBERR))
 		check_fail(r, __FILE__, __LINE__, "%s: %s", what, result_name(res));
 }
 
@@ -220,7 +224,7 @@ enum result t_hwr_matrix(struct dev *d, const struct opts *o, struct report *r)
 			if (EXPECT(r, e == 0, "%s: the guilty job %s", what,
 				   e == -ETIME ? "did not end" : errname(e)))
 				ended++;
-			replay_child_check(r, pid, what);
+			replay_child_check(r, pid, what, true);
 			if (lfwt_trace || o->verbose > 0)
 				fprintf(stderr, "  %s: guilty ended in %.1f ms, fence %s\n", what, ms,
 					fence == 1 ? "ok" : errname(fence));

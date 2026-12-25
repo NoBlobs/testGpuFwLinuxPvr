@@ -54,7 +54,10 @@ static enum result wait_replay(pid_t pid)
  * Runtime PM changed under load: two background replays with their waits
  * skipped keep jobs in flight while power/control switches between on and
  * auto and the autosuspend delay between 0, 1 and 10 ms every 20 ms; a
- * foreground replay must still give the recorded pages.
+ * foreground replay must still give the recorded pages. The background unmaps
+ * memory that its jobs still use, since it skips the waits. The reset after such a
+ * page fault can take a job of the foreground too, which is then told (EIO): start
+ * it again.
  */
 enum result t_pm_load(struct dev *d, const struct opts *o, struct report *r)
 {
@@ -72,7 +75,7 @@ enum result t_pm_load(struct dev *d, const struct opts *o, struct report *r)
 	pid_t b1 = fork_replay(d, o->rec, &bg, true), b2 = fork_replay(d, o->rec, &bg, true);
 	struct replay_opts fg = rec_opts(o, o->rec);
 	pid_t f = fork_replay(d, o->rec, &fg, false);
-	uint32_t flips = 0;
+	uint32_t flips = 0, lost = 0;
 
 	for (;;) {
 		int s;
@@ -80,6 +83,11 @@ enum result t_pm_load(struct dev *d, const struct opts *o, struct report *r)
 		if (waitpid(f, &s, WNOHANG) == f) {
 			enum result res = WIFEXITED(s) ? (enum result)WEXITSTATUS(s) : R_FAIL;
 
+			if (res == R_JOBERR && lost < 20) {
+				lost++;
+				f = fork_replay(d, o->rec, &fg, false);
+				continue;
+			}
 			EXPECT(r, res == R_PASS, "foreground replay under PM changes: %s", result_name(res));
 			break;
 		}
@@ -94,7 +102,8 @@ enum result t_pm_load(struct dev *d, const struct opts *o, struct report *r)
 	waitpid(b2, nullptr, 0);
 	dev_power_write(d->path, "autosuspend_delay_ms", delay);
 	dev_power_write(d->path, "control", ctl);
-	snprintf(r->detail, sizeof(r->detail), "%u runtime PM setting changes during a replay with 2 loads", flips);
+	snprintf(r->detail, sizeof(r->detail), "%u runtime PM setting changes during a replay with 2 loads, %u replays lost a job to a reset",
+		 flips, lost);
 	dev_health(d, o, r, "runtime PM changes under load");
 	return R_PASS;
 }

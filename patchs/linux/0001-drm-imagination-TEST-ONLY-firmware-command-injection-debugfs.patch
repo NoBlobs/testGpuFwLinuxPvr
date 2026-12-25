@@ -129,12 +129,11 @@ License: GPL-2.0-only OR MIT, like the driver.
  #include "pvr_device_info.h"
  
  #include "pvr_fw.h"
-@@ -803,6 +804,7 @@
- 	 * Deinitialization stages are performed in reverse order compared to
- 	 * the initialization stages in pvr_device_init().
- 	 */
+@@ -833,5 +834,6 @@
+ void
+ pvr_device_fini(struct pvr_device *pvr_dev)
+ {
 +	pvr_kccb_inject_fini(pvr_dev);
- 	pvr_device_irq_fini(pvr_dev);
  	pvr_device_gpu_fini(pvr_dev);
  }
 --- /dev/null
@@ -398,8 +397,8 @@ License: GPL-2.0-only OR MIT, like the driver.
 +	mutex_lock(&inject_lock);
 +	if (scratch_obj && scratch_dev == pvr_dev) {
 +		/*
-+		 * The GPU is off already. An MMU flush would fail, then reset a GPU
-+		 * without power, which hangs the machine.
++		 * The GPU is off already. On drivers that do not check for that, an
++		 * MMU flush would reset a GPU without power, which hangs the machine.
 +		 */
 +		WRITE_ONCE(pvr_dev->fw_dev.initialised, false);
 +		pvr_fw_object_unmap_and_destroy(scratch_obj);
