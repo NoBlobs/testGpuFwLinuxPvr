@@ -24,7 +24,9 @@
 #include "third_party/pvr_drm.h"
 
 #define REC_MAGIC "LFWTREC1"
-#define REC_VERSION 1u
+/* 2: rec_job.ext_len. Version 1 has zero there, so a reader of 2 reads both. */
+#define REC_VERSION 2u
+#define REC_VERSION_MIN 1u
 
 struct rec_file_hdr {
 	char magic[8];
@@ -48,7 +50,7 @@ enum rec_type {
 	REC_FL_DESTROY,         /* rec_handle */
 	REC_HWRT_CREATE,        /* rec_hwrt_create */
 	REC_HWRT_DESTROY,       /* rec_handle */
-	REC_SUBMIT,             /* rec_submit, then per job: rec_job + stream + sync ops */
+	REC_SUBMIT,             /* rec_submit, then per job: rec_job + stream + sync ops + timestamp address */
 	REC_SYNCOBJ_CREATE,     /* rec_syncobj */
 	REC_SYNCOBJ_DESTROY,    /* rec_handle */
 	REC_SYNCOBJ_WAIT,       /* rec_wait + handles (+ points) */
@@ -159,8 +161,11 @@ struct rec_job {
 	uint32_t nsync;
 	uint32_t hwrt_set;
 	uint32_t hwrt_index;
-	uint32_t pad;
-	/* uint8_t stream[stream_len] (padded to 8), struct drm_pvr_sync_op ops[nsync] */
+	uint32_t ext_len;       /* what the job has beyond struct drm_pvr_job: 0, or 8 */
+	/*
+	 * uint8_t stream[stream_len] (padded to 8), struct drm_pvr_sync_op ops[nsync],
+	 * uint64_t timestamp_addr (driver 1.2; only when not zero)
+	 */
 };
 
 struct rec_syncobj {

@@ -64,6 +64,7 @@ static void replay_child_check(struct report *r, pid_t pid, const char *what)
 /*
  * One guilty all-zero job of `type` on n, waited for. Returns 0 when it
  * ended (`*ms` its time, `*fence` the syncobj status), -ETIME when not.
+ * A context that is lost because of it (driver 1.2) is replaced.
  */
 static int guilty(struct dev *d, int fd, struct null_env *n, uint32_t type, uint64_t timeout_ns,
 		  double *ms, int *fence)
@@ -75,12 +76,18 @@ static int guilty(struct dev *d, int fd, struct null_env *n, uint32_t type, uint
 		return e;
 	const uint64_t t0 = now_ns();
 
-	if ((e = null_submit(d, fd, n, type, so)) == 0) {
+	const struct drm_pvr_sync_op op = { .handle = so, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
+
+	if ((e = null_submit_renew(d, fd, n, type, &op, 1)) == 0) {
 		e = syncobj_wait(fd, so, timeout_ns);
 		if (ms)
 			*ms = (double)(now_ns() - t0) / 1e6;
 		if (fence)
 			*fence = syncobj_status(fd, so);
+		const uint32_t had = n->n_old;
+
+		if (e == 0 && (e = null_renew(d, fd, n, type)) == 0 && n->n_old > had)
+			ctx_destroy(fd, n->old[--n->n_old]);    /* nothing queued: no need to keep it */
 	}
 	syncobj_destroy(fd, so);
 	return e;
@@ -316,7 +323,10 @@ enum result t_hwr_storm(struct dev *d, const struct opts *o, struct report *r)
 
 		for (int k = 0; k < 2; k++) {
 			SETUP(syncobj_create(fd, false, &so[k]));
-			EXPECT_OK(r, null_submit(d, fd, &n, pairs[p][k], so[k]));
+			const struct drm_pvr_sync_op op = { .handle = so[k],
+							    .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
+
+			EXPECT_OK(r, null_submit_renew(d, fd, &n, pairs[p][k], &op, 1));
 		}
 		for (int k = 0; k < 2; k++) {
 			EXPECT(r, syncobj_wait(fd, so[k], to) == 0, "%s with %s at once: the %s job did not end",
@@ -334,6 +344,72 @@ enum result t_hwr_storm(struct dev *d, const struct opts *o, struct report *r)
 	return R_PASS;
 }
 
+/* ------------------------------------------------------------ power between geometry and fragment */
+/*
+ * A geometry job whose fragment job has not been submitted: the clean-room firmware
+ * loses the render if the GPU is powered off then, so the kernel must keep it on
+ * (Imagination_Rogue's patchs-bug-fix/06-power-between-geometry-and-fragment), and let
+ * it go when the fragment job ran, the dataset is destroyed or the fd is closed. The
+ * all-zero geometry fails, but it counts all the same. A kernel without the patch fails
+ * here: nothing in the UAPI tells it apart. rec-gap checks that the render survives.
+ */
+enum result t_geom_hold(struct dev *d, const struct opts *o, struct report *r)
+{
+	static const char *const ends[] = { "the fragment job", "destroying the dataset", "closing the fd" };
+	const uint64_t to = 2 * (uint64_t)OPT(o->timeout_s, 30u) * 1000000000ull;
+	static struct null_env n;
+	uint32_t held = 0, released = 0;
+	char ctl[16];
+
+	if (dev_power_read(d->path, "control", ctl, sizeof(ctl)) || strcmp(ctl, "auto")) {
+		snprintf(r->detail, sizeof(r->detail), "needs runtime power management (power/control = auto)");
+		return R_SKIP;
+	}
+	const uint32_t off_ms = autosuspend_delay_ms(d->path) + 3000;
+
+	for (size_t i = 0; i < sizeof(ends) / sizeof(ends[0]); i++) {
+		int fd = dev_fd(d);
+
+		SETUP(fd < 0 ? fd : 0);
+		SETUP(null_init(d, fd, &n, true));
+		if (EXPECT_OK(r, wait_runtime_status(d->path, "suspended", off_ms))) {
+			null_fini(fd, &n);      /* in use by something else: no answer to get */
+			close(fd);
+			break;
+		}
+		EXPECT_OK(r, guilty(d, fd, &n, DRM_PVR_JOB_TYPE_GEOMETRY, to, nullptr, nullptr));
+		const bool on = wait_runtime_status(d->path, "suspended", off_ms - 2000) == -ETIME;
+
+		held += on;
+		EXPECT(r, on, "powered off after a geometry job without its fragment job (needs the kernel "
+		       "patch 06-power-between-geometry-and-fragment)");
+		if (i == 0)
+			EXPECT_OK(r, guilty(d, fd, &n, DRM_PVR_JOB_TYPE_FRAGMENT, to, nullptr, nullptr));
+		if (i == 1) {
+			EXPECT_OK(r, hwrt_destroy(fd, n.hwrt));
+			n.hwrt = 0;
+		}
+		if (i == 2) {
+			free(n.old);
+			n.old = nullptr;
+			close(fd);
+		}
+		const bool off = wait_runtime_status(d->path, "suspended", off_ms) == 0;
+
+		released += off;
+		EXPECT(r, off, "the GPU stays on after %s", ends[i]);
+		if (i < 2) {
+			null_fini(fd, &n);
+			close(fd);
+		}
+	}
+	snprintf(r->detail, sizeof(r->detail),
+		 "on after %u of 3 geometry jobs; off again after the fragment job, the dataset, the fd: %u of 3",
+		 held, released);
+	dev_health(d, o, r, "geometry jobs without fragment jobs");
+	return R_PASS;
+}
+
 /* ------------------------------------------------------------ 7.1 */
 struct sub_thread {
 	struct dev *d;
@@ -343,6 +419,7 @@ struct sub_thread {
 	uint32_t *so;
 	uint32_t fails;
 	pthread_barrier_t *bar;
+	pthread_mutex_t *renew;
 };
 
 static void *sub_thread_fn(void *arg)
@@ -356,14 +433,36 @@ static void *sub_thread_fn(void *arg)
 	for (uint32_t i = 0; i < t->count; i++) {
 		struct drm_pvr_sync_op op = { .handle = t->so[i], .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
 		struct drm_pvr_job j = {
-			.type = DRM_PVR_JOB_TYPE_COMPUTE, .context_handle = t->n->cc,
+			.type = DRM_PVR_JOB_TYPE_COMPUTE,
 			.cmd_stream = (uint64_t)(uintptr_t)buf,
 			.cmd_stream_len = stream_size(t->d, DRM_PVR_JOB_TYPE_COMPUTE, len),
 			.sync_ops = DRM_PVR_OBJ_ARRAY(1, &op),
 		};
 
-		if (submit(t->fd, &j, 1))
-			t->fails++;
+		int e;
+
+		/*
+		 * A context lost to an earlier job (driver 1.2) takes no more: the first
+		 * thread that notices puts a new one there for all. The others may lose
+		 * that one before this job gets in, so more than one try is normal.
+		 */
+		for (uint32_t tries = 0; ; tries++) {
+			pthread_mutex_lock(t->renew);
+			j.context_handle = t->n->cc;
+			pthread_mutex_unlock(t->renew);
+			e = submit(t->fd, &j, 1);
+			if (e != -EIO || tries == 100 || !ctx_is_lost(t->fd, j.context_handle))
+				break;
+			pthread_mutex_lock(t->renew);
+			if (t->n->cc == j.context_handle)
+				e = null_renew(t->d, t->fd, t->n, DRM_PVR_JOB_TYPE_COMPUTE);
+			else
+				e = 0;
+			pthread_mutex_unlock(t->renew);
+			if (e)
+				break;
+		}
+		t->fails += e != 0;
 	}
 	return nullptr;
 }
@@ -388,10 +487,12 @@ enum result t_null_threads(struct dev *d, const struct opts *o, struct report *r
 	struct sub_thread *th = calloc(nt, sizeof(*th));
 	pthread_t *tid = calloc(nt, sizeof(*tid));
 	pthread_barrier_t bar;
+	pthread_mutex_t renew = PTHREAD_MUTEX_INITIALIZER;
 
 	pthread_barrier_init(&bar, nullptr, nt);
 	for (uint32_t i = 0; i < nt; i++) {
-		th[i] = (struct sub_thread){ .d = d, .fd = fd, .n = &n, .count = per, .bar = &bar };
+		th[i] = (struct sub_thread){ .d = d, .fd = fd, .n = &n, .count = per, .bar = &bar,
+					    .renew = &renew };
 		th[i].so = calloc(per, sizeof(uint32_t));
 		for (uint32_t k = 0; k < per; k++)
 			SETUP(syncobj_create(fd, false, &th[i].so[k]));
@@ -417,9 +518,12 @@ enum result t_null_threads(struct dev *d, const struct opts *o, struct report *r
 	pthread_barrier_destroy(&bar);
 	free(th);
 	free(tid);
+	const uint32_t lost = n.n_old;
+
 	null_fini(fd, &n);
 	close(fd);
-	snprintf(r->detail, sizeof(r->detail), "%u threads x %u all-zero compute jobs on one context", nt, per);
+	snprintf(r->detail, sizeof(r->detail), "%u threads x %u all-zero compute jobs on one context%s", nt, per,
+		 lost ? " at a time, replaced when lost" : "");
 	dev_health(d, o, r, "threads submitting on one context");
 	return R_PASS;
 }

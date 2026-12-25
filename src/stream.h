@@ -50,6 +50,7 @@ struct null_env {
 	struct rt_env rt;
 	struct streams s;
 	uint8_t buf[8192];
+	uint32_t *old, n_old;   /* replaced contexts, destroyed by null_fini */
 };
 
 int null_init(struct dev *d, int fd, struct null_env *n, bool render);
@@ -59,5 +60,20 @@ int null_submit_ops(struct dev *d, int fd, struct null_env *n, uint32_t type,
 		    const struct drm_pvr_sync_op *ops, uint32_t nops);
 /* The same, signalling binary syncobj `so` (0: no sync op). */
 int null_submit(struct dev *d, int fd, struct null_env *n, uint32_t type, uint32_t so);
+/*
+ * Since driver 1.2 a context that lost a job refuses the next ones with EIO.
+ * Before, it took them, and there is no way to ask: always false.
+ */
+bool ctx_is_lost(int fd, uint32_t ctx);
+/* The context of n that takes jobs of `type`. */
+uint32_t *null_ctx(struct null_env *n, uint32_t type);
+/*
+ * If the context for `type` is lost, put a new one in its place; 0 also when there
+ * was nothing to do. The old one may still have jobs queued: null_fini destroys it.
+ */
+int null_renew(struct dev *d, int fd, struct null_env *n, uint32_t type);
+/* null_submit_ops; refused because the context is lost: once more, on a new context. */
+int null_submit_renew(struct dev *d, int fd, struct null_env *n, uint32_t type,
+		      const struct drm_pvr_sync_op *ops, uint32_t nops);
 /* Name of a job type: "geometry", "fragment", "compute", "transfer". */
 const char *job_type_name(uint32_t type);

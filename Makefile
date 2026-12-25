@@ -14,7 +14,7 @@ CFLAGS  ?= -O2 -g
 CFLAGS  += -std=gnu23 -Wall -Wextra -Werror -Wshadow -Wformat=2 -D_GNU_SOURCE -Isrc
 LDFLAGS ?=
 
-HDRS     := $(wildcard src/*.h) third_party/pvr_drm.h
+HDRS     := $(wildcard src/*.h) src/third_party/pvr_drm.h
 APP_SRCS := $(filter-out src/rec_preload.c,$(wildcard src/*.c))
 APP_OBJS := $(APP_SRCS:src/%.c=$(BUILD)/%.o)
 

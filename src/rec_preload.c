@@ -20,6 +20,8 @@
  *   LFWT_REC_VERBOSE=1   log what is recorded on stderr
  */
 #include "rec.h"
+#include "uapi_vk1.4.h"
+#include "cache.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -396,6 +398,13 @@ static void emit_run(uint32_t type, struct tmap *m, uint32_t p0, uint32_t p1)
 		m->bo->known[m->first + p] = hash_page(src + (size_t)(p - p0) * pg);
 }
 
+/* Pages [p0, p1) of a cached map: read them from the memory, where the GPU writes. */
+static void map_sync(const struct tmap *m, uint32_t p0, uint32_t p1)
+{
+	if (m->bo->flags & BO_CPU_CACHED)
+		cache_sync((const uint8_t *)m->start + (size_t)p0 * pg, (size_t)(p1 - p0) * pg);
+}
+
 /*
  * Upload every block the CPU wrote, and write-protect the mappings again.
  * The dirty bits are cleared and the mappings protected before the pages
@@ -437,6 +446,7 @@ static void flush_uploads(void)
 
 			while (q < np && take[q])
 				q++;
+			map_sync(m, p, q);
 			emit_run(REC_UPLOAD, m, p, q);
 			n += q - p;
 			p = q;
@@ -450,6 +460,8 @@ static void flush_uploads(void)
 static unsigned observe_map(struct tmap *m)
 {
 	uint32_t np = (uint32_t)((m->end - m->start) / pg);
+
+	map_sync(m, 0, np);
 	uint32_t run = UINT32_MAX;
 	unsigned n = 0;
 
@@ -528,6 +540,8 @@ static void on_mmap(void *p, size_t len, int prot, int fd, uint64_t off)
 	m->f = f;
 	m->first = first;
 	/* pages that differ from what was last seen were written by the GPU */
+	if (prot & PROT_READ)
+		map_sync(m, 0, (uint32_t)((m->end - m->start) / pg));
 	if (prot & PROT_READ)
 		for (uint32_t i = 0; i < (m->end - m->start) / pg; i++)
 			b->known[first + i] = hash_page((const uint8_t *)p + (size_t)i * pg);
@@ -645,32 +659,39 @@ static void rec_handles(uint32_t type, struct tfd *f, int ret, uint32_t count,
 	put(points, pl);
 }
 
+/* Job `i` of the caller's array, whatever version of struct drm_pvr_job it uses. */
+static struct job_ts read_job(const uint8_t *jobs, uint32_t stride, uint32_t i)
+{
+	struct job_ts t = { 0 };
+
+	memcpy(&t, jobs + (size_t)i * stride, stride < sizeof(t) ? stride : sizeof(t));
+	return t;
+}
+
 static void record_submit(struct tfd *f, int ret, const struct drm_pvr_ioctl_submit_jobs_args *a)
 {
 	const uint8_t *jb = (const uint8_t *)(uintptr_t)a->jobs.array;
 	size_t len = sizeof(struct rec_submit);
 
 	for (uint32_t i = 0; i < a->jobs.count; i++) {
-		struct drm_pvr_job j = { 0 };
+		const struct job_ts t = read_job(jb, a->jobs.stride, i);
 
-		memcpy(&j, jb + (size_t)i * a->jobs.stride,
-		       a->jobs.stride < sizeof(j) ? a->jobs.stride : sizeof(j));
-		len += sizeof(struct rec_job) + rec_pad8(j.cmd_stream_len) +
-		       (size_t)j.sync_ops.count * sizeof(struct drm_pvr_sync_op);
+		len += sizeof(struct rec_job) + rec_pad8(t.job.cmd_stream_len) +
+		       (size_t)t.job.sync_ops.count * sizeof(struct drm_pvr_sync_op) +
+		       (t.timestamp_addr ? sizeof(t.timestamp_addr) : 0);
 	}
 	struct rec_submit s = { .c = { f->id, ret }, .njobs = a->jobs.count };
 
 	rec_begin(REC_SUBMIT, len);
 	put(&s, sizeof(s));
 	for (uint32_t i = 0; i < a->jobs.count; i++) {
-		struct drm_pvr_job j = { 0 };
-
-		memcpy(&j, jb + (size_t)i * a->jobs.stride,
-		       a->jobs.stride < sizeof(j) ? a->jobs.stride : sizeof(j));
+		const struct job_ts t = read_job(jb, a->jobs.stride, i);
+		const struct drm_pvr_job j = t.job;
 		struct rec_job rj = {
 			.type = j.type, .context = j.context_handle, .flags = j.flags,
 			.stream_len = j.cmd_stream_len, .nsync = j.sync_ops.count,
 			.hwrt_set = j.hwrt.set_handle, .hwrt_index = j.hwrt.data_index,
+			.ext_len = t.timestamp_addr ? sizeof(t.timestamp_addr) : 0,
 		};
 
 		put(&rj, sizeof(rj));
@@ -685,6 +706,7 @@ static void record_submit(struct tfd *f, int ret, const struct drm_pvr_ioctl_sub
 			       j.sync_ops.stride < sizeof(op) ? j.sync_ops.stride : sizeof(op));
 			put(&op, sizeof(op));
 		}
+		put(&t.timestamp_addr, rj.ext_len);
 	}
 }
 

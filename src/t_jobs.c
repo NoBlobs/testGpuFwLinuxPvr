@@ -10,6 +10,7 @@
  */
 #include "lfwt.h"
 #include "stream.h"
+#include "uapi_vk1.4.h"
 
 #include <errno.h>
 #include <linux/sync_file.h>
@@ -61,8 +62,11 @@ static uint64_t fence_time(int fd, uint32_t so)
 	return t;
 }
 
-/* One all-zero compute job on context `ctx` of n, with extra wait ops, signalling `out`. */
-static int dep_job(struct dev *d, int fd, struct null_env *n, uint32_t ctx,
+/*
+ * One all-zero compute job on context `*ctx` of n, with extra wait ops, signalling
+ * `out`. A context lost to an earlier job (driver 1.2) is replaced, in `*ctx` too.
+ */
+static int dep_job(struct dev *d, int fd, struct null_env *n, uint32_t *ctx,
 		   const struct drm_pvr_sync_op *waits, uint32_t nwaits, uint32_t out)
 {
 	struct drm_pvr_sync_op ops[8];
@@ -72,11 +76,14 @@ static int dep_job(struct dev *d, int fd, struct null_env *n, uint32_t ctx,
 		ops[k++] = waits[i];
 	ops[k++] = (struct drm_pvr_sync_op){ .handle = out, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
 	const uint32_t save = n->cc;
-	int e;
 
-	n->cc = ctx;
-	e = null_submit_ops(d, fd, n, DRM_PVR_JOB_TYPE_COMPUTE, ops, k);
-	n->cc = save;
+	n->cc = *ctx;
+	const int e = null_submit_renew(d, fd, n, DRM_PVR_JOB_TYPE_COMPUTE, ops, k);
+
+	if (ctx != &n->cc) {
+		*ctx = n->cc;
+		n->cc = save;
+	}
 	return e;
 }
 
@@ -127,10 +134,10 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 	/* another context, same fd */
 	SETUP(syncobj_create(fd, false, &a));
 	SETUP(syncobj_create(fd, false, &b));
-	EXPECT_OK(r, dep_job(d, fd, &n, n.cc, nullptr, 0, a));
+	EXPECT_OK(r, dep_job(d, fd, &n, &n.cc, nullptr, 0, a));
 	struct drm_pvr_sync_op w = wait_on(a);
 
-	EXPECT_OK(r, dep_job(d, fd, &n, cc2, &w, 1, b));
+	EXPECT_OK(r, dep_job(d, fd, &n, &cc2, &w, 1, b));
 	EXPECT_OK(r, syncobj_wait(fd, b, to));
 	check_order(r, "other context", fence_time(fd, a), fence_time(fd, b));
 
@@ -140,13 +147,13 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 	SETUP(syncobj_create(fd, false, &a2));
 	SETUP(syncobj_create(fd2, false, &b2));
 	SETUP(syncobj_create(fd2, false, &c));
-	EXPECT_OK(r, dep_job(d, fd, &n, n.cc, nullptr, 0, a2));
+	EXPECT_OK(r, dep_job(d, fd, &n, &n.cc, nullptr, 0, a2));
 	int sf = export_sync_file(fd, a2);
 
 	if (EXPECT(r, sf >= 0, "export sync_file: %s", errname(sf))) {
 		EXPECT_OK(r, import_sync_file(fd2, c, sf));
 		w = wait_on(c);
-		EXPECT_OK(r, dep_job(d, fd2, &n2, n2.cc, &w, 1, b2));
+		EXPECT_OK(r, dep_job(d, fd2, &n2, &n2.cc, &w, 1, b2));
 		EXPECT_OK(r, syncobj_wait(fd2, b2, to));
 		check_order(r, "other fd", fence_time(fd, a2), fence_time(fd2, b2));
 	}
@@ -155,7 +162,7 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 	uint32_t a3;
 
 	SETUP(syncobj_create(fd, false, &a3));
-	EXPECT_OK(r, dep_job(d, fd, &n, n.cc, nullptr, 0, a3));
+	EXPECT_OK(r, dep_job(d, fd, &n, &n.cc, nullptr, 0, a3));
 	int sf3 = export_sync_file(fd, a3), pipefd[2];
 
 	if (EXPECT(r, sf3 >= 0 && pipe(pipefd) == 0, "export sync_file / pipe")) {
@@ -172,7 +179,7 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 			    syncobj_create(cfd, false, &out) == 0 && import_sync_file(cfd, in, sf3) == 0) {
 				struct drm_pvr_sync_op cw = wait_on(in);
 
-				if (dep_job(d, cfd, &nc, nc.cc, &cw, 1, out) == 0 && syncobj_wait(cfd, out, to) == 0)
+				if (dep_job(d, cfd, &nc, &nc.cc, &cw, 1, out) == 0 && syncobj_wait(cfd, out, to) == 0)
 					tb = fence_time(cfd, out);
 			}
 			if (write(pipefd[1], &tb, sizeof(tb)) != sizeof(tb))
@@ -204,23 +211,24 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 			{ .handle = b4, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL },
 		};
 
-		EXPECT_OK(r, null_submit_ops(d, fd, &n, DRM_PVR_JOB_TYPE_COMPUTE, ops, 2));
+		EXPECT_OK(r, null_submit_renew(d, fd, &n, DRM_PVR_JOB_TYPE_COMPUTE, ops, 2));
 		struct drm_pvr_sync_op tw = { .handle = tl, .value = 1,
 					      .flags = DRM_PVR_SYNC_OP_FLAG_WAIT |
 						       DRM_PVR_SYNC_OP_FLAG_HANDLE_TYPE_TIMELINE_SYNCOBJ };
 
-		EXPECT_OK(r, dep_job(d, fd, &n, cc2, &tw, 1, b5));
+		EXPECT_OK(r, dep_job(d, fd, &n, &cc2, &tw, 1, b5));
 		EXPECT_OK(r, syncobj_wait(fd, b5, to));
 		check_order(r, "timeline point", fence_time(fd, b4), fence_time(fd, b5));
 		/* the same point, already signalled */
 		uint32_t b6;
 
 		SETUP(syncobj_create(fd, false, &b6));
-		EXPECT_OK(r, dep_job(d, fd, &n, n.cc, &tw, 1, b6));
+		EXPECT_OK(r, dep_job(d, fd, &n, &n.cc, &tw, 1, b6));
 		EXPECT_OK(r, syncobj_wait(fd, b6, to));
 		/* a point nothing has submitted yet */
 		tw.value = 5;
-		EXPECT_FAIL(r, dep_job(d, fd, &n, n.cc, &tw, 1, b6));
+		EXPECT_OK(r, null_renew(d, fd, &n, DRM_PVR_JOB_TYPE_COMPUTE));   /* not refused for that */
+		EXPECT_FAIL(r, dep_job(d, fd, &n, &n.cc, &tw, 1, b6));
 	}
 
 	/* a syncobj created signalled */
@@ -229,7 +237,7 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 	SETUP(syncobj_create(fd, true, &sig));
 	SETUP(syncobj_create(fd, false, &b7));
 	w = wait_on(sig);
-	EXPECT_OK(r, dep_job(d, fd, &n, n.cc, &w, 1, b7));
+	EXPECT_OK(r, dep_job(d, fd, &n, &n.cc, &w, 1, b7));
 	EXPECT_OK(r, syncobj_wait(fd, b7, to));
 
 	/* a chain on alternating contexts */
@@ -241,7 +249,7 @@ enum result t_deps(struct dev *d, const struct opts *o, struct report *r)
 			break;
 		struct drm_pvr_sync_op cw = wait_on(i ? links[i - 1] : sig);
 
-		if (EXPECT_OK(r, dep_job(d, fd, &n, i & 1 ? cc2 : n.cc, &cw, 1, links[i])))
+		if (EXPECT_OK(r, dep_job(d, fd, &n, i & 1 ? &cc2 : &n.cc, &cw, 1, links[i])))
 			break;
 		made++;
 	}
@@ -288,10 +296,11 @@ static void sched_event(double ms, const char *msg, void *arg)
 /*
  * The faulty context: the kernel marks a context faulty when the scheduler
  * times out (2 x 30 s) with its jobs unfinished, and every later submission
- * on it gets EIO. A firmware reset alone does not mark it. An all-zero
- * transfer job runs until the firmware's lockup detection or the scheduler
- * timeout ends it; then a second job on the same context must be refused
- * exactly when a scheduler timeout was logged. Another context of the fd must
+ * on it gets EIO. Since driver 1.2 a reset by the firmware marks it too, and
+ * GET_CONTEXT_STATE tells; before, it did not. An all-zero transfer job runs
+ * until the firmware's lockup detection or the scheduler timeout ends it; then
+ * a second job on the same context must be refused exactly when the driver
+ * says that it is lost (1.2), or when a scheduler timeout was logged. Another context of the fd must
  * keep working, and a new context must work. With the clean-room firmware the
  * lockup detection (about 30 s) comes first; a build with
  * patch/Imagination_BXE-2-32/0002 (TEST_FW_NO_LOCKUP_DETECT) reaches the
@@ -322,6 +331,9 @@ enum result t_ctx_faulty(struct dev *d, const struct opts *o, struct report *r)
 		kmsg_follow_read(&kf, sched_event, &ev);
 		kmsg_follow_close(&kf);
 	}
+	struct ctx_state_args cs = { .handle = n.tc };
+	const bool has_state = xioctl(fd, IOCTL_GET_CONTEXT_STATE, &cs) == 0;
+	const bool lost = has_state && (cs.flags & STATE_LOST);
 	/* a second job on the same context */
 	uint32_t so2;
 
@@ -329,14 +341,17 @@ enum result t_ctx_faulty(struct dev *d, const struct opts *o, struct report *r)
 	int e2 = null_submit_ops(d, fd, &n, DRM_PVR_JOB_TYPE_COMPUTE, nullptr, 0);   /* other context */
 
 	EXPECT(r, e2 == 0, "a compute job on another context of the fd: %s", errname(e2));
-	if (follow) {
+	if (follow || has_state) {      /* otherwise there is nothing to compare with */
 		struct drm_pvr_sync_op op = { .handle = so2, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
 		int e3 = null_submit_ops(d, fd, &n, DRM_PVR_JOB_TYPE_TRANSFER_FRAG, &op, 1);
 
+		if (has_state)
+			EXPECT(r, e3 == (lost ? -EIO : 0), "the context is%s lost, and a new job got %s",
+			       lost ? "" : " not", errname(e3));
 		if (ev.timeouts)
 			EXPECT(r, e3 == -EIO, "after a scheduler timeout the context must be faulty: got %s",
 			       errname(e3));
-		else
+		else if (!has_state)
 			EXPECT(r, e3 == 0, "no scheduler timeout, so the context is not faulty: got %s", errname(e3));
 		if (e3 == 0)
 			syncobj_wait(fd, so2, to);
@@ -351,7 +366,7 @@ enum result t_ctx_faulty(struct dev *d, const struct opts *o, struct report *r)
 	close(fd);
 	snprintf(r->detail, sizeof(r->detail),
 		 "all-zero transfer ended in %.0f ms; %u firmware resets, %u scheduler timeouts: context %s",
-		 ms, ev.resets, ev.timeouts, ev.timeouts ? "faulty (EIO)" : "not faulty");
+		 ms, ev.resets, ev.timeouts, ev.timeouts || lost ? "faulty (EIO)" : "not faulty");
 	dev_health(d, o, r, "a faulty context");
 	return R_PASS;
 }
@@ -414,7 +429,10 @@ enum result t_hwr_recon(struct dev *d, const struct opts *o, struct report *r)
 		uint32_t so;
 
 		SETUP(syncobj_create(fd, false, &so));
-		EXPECT_OK(r, null_submit(d, fd, &n, type, so));
+		const struct drm_pvr_sync_op op = { .handle = so, .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
+
+		/* the geometry job may have cost the context (driver 1.2) */
+		EXPECT_OK(r, null_submit_renew(d, fd, &n, type, &op, 1));
 		EXPECT(r, syncobj_wait(fd, so, to) == 0, "the all-zero %s job did not end", job_type_name(type));
 		syncobj_destroy(fd, so);
 	}

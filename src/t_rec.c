@@ -279,6 +279,52 @@ enum result t_rec_pm(struct dev *d, const struct opts *o, struct report *r)
 	return R_PASS;
 }
 
+/*
+ * Every job alone, and after every geometry job (-n, default 64 of them) a pause with
+ * nothing to do, longer than the autosuspend delay (20 ms here, as root). What the
+ * geometry left for its fragment job must survive it: the pages must match, whether
+ * the GPU stayed on or not. rec-split has no pause, and rec-pm pauses only between
+ * submissions. With the clean-room firmware the GPU has to stay on, which needs
+ * Imagination_Rogue's patchs-bug-fix/06-power-between-geometry-and-fragment.
+ */
+enum result t_rec_gap(struct dev *d, const struct opts *o, struct report *r)
+{
+	struct replay_opts ro = base_opts(o);
+	struct replay_stats st = { 0 };
+	char ctl[16], delay[32];
+
+	if (dev_power_read(d->path, "control", ctl, sizeof(ctl)) || strcmp(ctl, "auto") ||
+	    dev_power_read(d->path, "autosuspend_delay_ms", delay, sizeof(delay))) {
+		snprintf(r->detail, sizeof(r->detail), "needs runtime power management (power/control = auto)");
+		return R_SKIP;
+	}
+	const bool changed = dev_power_write(d->path, "autosuspend_delay_ms", "20") == 0;
+
+	ro.gap_ms = autosuspend_delay_ms(d->path) + 130;
+	ro.gap_max = OPT(o->iters, 64u);
+	enum result res = replay_file(d->path, o->rec, &ro, &st);
+
+	if (changed)
+		dev_power_write(d->path, "autosuspend_delay_ms", delay);
+	if (!st.gaps && res == R_PASS) {
+		snprintf(r->detail, sizeof(r->detail), "the recording has no geometry job");
+		return R_SKIP;
+	}
+	r->checks++;
+	if (res != R_PASS)
+		check_fail(r, __FILE__, __LINE__, "%s: %llu bad pages, %llu job errors; the GPU was off in %llu "
+			   "of %llu pauses%s", result_name(res), (unsigned long long)st.bad_pages,
+			   (unsigned long long)st.job_errors, (unsigned long long)st.gaps_off,
+			   (unsigned long long)st.gaps,
+			   st.gaps_off ? " (is the kernel patch 06-power-between-geometry-and-fragment there?)" : "");
+	snprintf(r->detail, sizeof(r->detail),
+		 "%llu pauses of %u ms after a geometry job, the GPU off in %llu; %llu/%llu pages bad, "
+		 "%llu job errors", (unsigned long long)st.gaps, ro.gap_ms, (unsigned long long)st.gaps_off,
+		 (unsigned long long)st.bad_pages, (unsigned long long)st.compared_pages,
+		 (unsigned long long)st.job_errors);
+	return R_PASS;
+}
+
 /* Interrupt the replay at every submission in turn (-n: how many points). */
 enum result t_rec_sweep(struct dev *d, const struct opts *o, struct report *r)
 {
@@ -494,7 +540,7 @@ enum result t_rec_flood(struct dev *d, const struct opts *o, struct report *r)
 {
 	const uint32_t n = OPT(o->iters, 3u);
 	struct replay_opts ro = base_opts(o);
-	uint64_t skipped = 0;
+	uint64_t skipped = 0, errors = 0;
 
 	ro.no_wait = true;
 	ro.no_compare = true;
@@ -503,7 +549,13 @@ enum result t_rec_flood(struct dev *d, const struct opts *o, struct report *r)
 		enum result res = replay_file(d->path, o->rec, &ro, &st);
 
 		r->checks++;
-		if (res != R_PASS)
+		/*
+		 * The recorded waits also protect the memory that the application
+		 * unmaps, so without them jobs can fault. A driver 1.2 reports that
+		 * in the fences; an older one says nothing.
+		 */
+		errors += st.job_errors;
+		if (res != R_PASS && (res != R_JOBERR || st.timeouts))
 			check_fail(r, __FILE__, __LINE__, "flooded replay %u: %s (%llu job errors, %llu timeouts)",
 				   i + 1, result_name(res), (unsigned long long)st.job_errors,
 				   (unsigned long long)st.timeouts);
@@ -514,7 +566,7 @@ enum result t_rec_flood(struct dev *d, const struct opts *o, struct report *r)
 	run(d, o, r, &clean, "clean replay after the floods");
 	size_t l = strlen(r->detail);
 
-	snprintf(r->detail + l, sizeof(r->detail) - l, "; %u floods, %llu recorded waits skipped", n,
-		 (unsigned long long)skipped);
+	snprintf(r->detail + l, sizeof(r->detail) - l, "; %u floods, %llu recorded waits skipped, %llu job errors", n,
+		 (unsigned long long)skipped, (unsigned long long)errors);
 	return R_PASS;
 }

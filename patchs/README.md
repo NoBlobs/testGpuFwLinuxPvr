@@ -14,15 +14,21 @@ None of them is derived from the manufacturer's firmware.
 ## `linux/` (apply in `../linux`, then rebuild `powervr.ko`)
 
 ```bash
-cd ../linux && git apply ../testGpuFwLinuxPvr/patch/linux/000*.patch
+cd ../linux && git apply ../testGpuFwLinuxPvr/patchs/linux/000*.patch
 ```
 
 | Patch | Kind | Needed by |
 |---|---|---|
 | `0001-drm-imagination-TEST-ONLY-firmware-command-injection-debugfs.patch` | **test only, never for production** | groups `fwcmd` (4.3), and `hwr-reset` (5.6), `stall-kick` (6.4, 3.4), `fwccb-restart` (4.2) |
+| `0002-drm-imagination-TEST-ONLY-firmware-command-injection-2.patch` (on top of `0001`) | **test only, never for production** | `fwcmd-ctx-table`, `-ccb-wrap`, `-fence`, `-fence-destroy`, `-checkpoint`, `-bad-header`, `-payload`, `-cleanup`, `-zsbuffer`, `-pow`, `-mmucache`, `-empty` |
 
-`0000` adds `/sys/kernel/debug/dri/N/pvr_test/kccb_inject` and `contexts`;
-Without it, the tests that need it are skipped.
+`0002` adds lines to `kccb_inject` (power requests, MMU cache flags, cleanup, forced
+updates, sync checkpoints, writes to the scratch page) and the file `queues`. Both
+apply to Linux 7.4 with the patches of Imagination_Rogue and compile there (riscv64, GCC 14);
+the tests that use them have not run on a board with it yet.
+
+`0001` adds `/sys/kernel/debug/dri/N/pvr_test/kccb_inject` and `contexts`.
+Without them, the tests that need it are skipped.
 
 ## `Imagination_BXE-2-32/` (apply in `../Imagination_BXE-2-32`)
 

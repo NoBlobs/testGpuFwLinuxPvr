@@ -2,8 +2,10 @@
 /* Copyright (C) 2026 Thalles Campagnani */
 /* Command stream framing: length probe and all-zero streams. */
 #include "stream.h"
+#include "uapi_vk1.4.h"
 
 #include <errno.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* Extension header: type in bits 31..29, continuation bit 28, data below. */
@@ -140,6 +142,11 @@ void null_fini(int fd, struct null_env *n)
 			ctx_destroy(fd, *ctx[i]);
 			*ctx[i] = 0;
 		}
+	for (uint32_t i = 0; i < n->n_old; i++)
+		ctx_destroy(fd, n->old[i]);
+	free(n->old);
+	n->old = nullptr;
+	n->n_old = 0;
 	if (n->hwrt) {
 		hwrt_destroy(fd, n->hwrt);
 		n->hwrt = 0;
@@ -150,6 +157,42 @@ void null_fini(int fd, struct null_env *n)
 		vm_destroy(fd, n->vm);
 	}
 	n->vm = 0;
+}
+
+uint32_t *null_ctx(struct null_env *n, uint32_t type)
+{
+	return type == DRM_PVR_JOB_TYPE_COMPUTE ? &n->cc :
+	       type == DRM_PVR_JOB_TYPE_TRANSFER_FRAG ? &n->tc : &n->rc;
+}
+
+bool ctx_is_lost(int fd, uint32_t ctx)
+{
+	struct ctx_state_args s = { .handle = ctx };
+
+	return xioctl(fd, IOCTL_GET_CONTEXT_STATE, &s) == 0 && (s.flags & STATE_LOST);
+}
+
+int null_renew(struct dev *d, int fd, struct null_env *n, uint32_t type)
+{
+	uint32_t *ctx = null_ctx(n, type), new;
+
+	if (!ctx_is_lost(fd, *ctx))
+		return 0;
+	uint32_t *old = realloc(n->old, (n->n_old + 1) * sizeof(*old));
+
+	if (!old)
+		return -ENOMEM;
+	n->old = old;
+	int e = ctx_create_zero(d, fd, type == DRM_PVR_JOB_TYPE_COMPUTE ? DRM_PVR_CTX_TYPE_COMPUTE :
+				       type == DRM_PVR_JOB_TYPE_TRANSFER_FRAG ? DRM_PVR_CTX_TYPE_TRANSFER_FRAG :
+										DRM_PVR_CTX_TYPE_RENDER,
+				0, n->vm, &new);
+
+	if (e)
+		return e;
+	n->old[n->n_old++] = *ctx;
+	*ctx = new;
+	return 0;
 }
 
 int null_submit_ops(struct dev *d, int fd, struct null_env *n, uint32_t type,
@@ -163,8 +206,7 @@ int null_submit_ops(struct dev *d, int fd, struct null_env *n, uint32_t type,
 	stream_fill_zero(d, type, len, n->buf, sizeof(n->buf));
 	struct drm_pvr_job j = {
 		.type = type,
-		.context_handle = type == DRM_PVR_JOB_TYPE_COMPUTE ? n->cc :
-				  type == DRM_PVR_JOB_TYPE_TRANSFER_FRAG ? n->tc : n->rc,
+		.context_handle = *null_ctx(n, type),
 		.cmd_stream = (uint64_t)(uintptr_t)n->buf,
 		.cmd_stream_len = stream_size(d, type, len),
 		.sync_ops = nops ? (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(nops, ops) : NO_SYNC_OPS,
@@ -173,6 +215,18 @@ int null_submit_ops(struct dev *d, int fd, struct null_env *n, uint32_t type,
 	};
 
 	return submit(fd, &j, 1);
+}
+
+int null_submit_renew(struct dev *d, int fd, struct null_env *n, uint32_t type,
+		      const struct drm_pvr_sync_op *ops, uint32_t nops)
+{
+	int e = null_submit_ops(d, fd, n, type, ops, nops);
+
+	if (e != -EIO || !ctx_is_lost(fd, *null_ctx(n, type)))
+		return e;
+	if ((e = null_renew(d, fd, n, type)))
+		return e;
+	return null_submit_ops(d, fd, n, type, ops, nops);
 }
 
 int null_submit(struct dev *d, int fd, struct null_env *n, uint32_t type, uint32_t so)

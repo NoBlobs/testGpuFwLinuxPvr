@@ -15,6 +15,7 @@
  */
 #include "lfwt.h"
 #include "stream.h"
+#include "inject.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -63,13 +64,18 @@ static const struct fwcmd fwcmds[] = {
 	{ "notify_woff", "notify_woff ctx=0", { "notify_woff ctx=0xffffffff" } },
 	{ "phr_cfg", "phr_cfg", { nullptr } },
 	{ "wdg_cfg", "wdg_cfg", { nullptr } },
-	{ "stateflags", "stateflags", { nullptr } },
+	/*
+	 * The named command carries zeros, which is "replace every flag, by none": the
+	 * firmware would run without its configuration until the next boot. Raw instead:
+	 * set (1) or clear (2) no flag.
+	 */
+	{ "stateflags", "raw 0x2abc00d1 0 1", { "raw 0x2abc00d1 0 2" } },
 	{ "osid_prio", "osid_prio", { nullptr } },
 	/* command types no firmware knows, and a command without the magic word */
 	{ "raw", "raw 0x2abc00fa", { "raw 0x2abc0000", "raw 0x2abc7fff 1 2 3 4", "raw 0" } },
 };
 
-static int inject_path(char *out, size_t len)
+int inject_path(char *out, size_t len)
 {
 	glob_t g;
 
@@ -83,7 +89,7 @@ static int inject_path(char *out, size_t len)
 }
 
 /* Send one line; 0 when executed, -errno otherwise (-ETIMEDOUT: not executed in time). */
-static int inject(const char *path, const char *line)
+int inject(const char *path, const char *line)
 {
 	int fd = open(path, O_WRONLY | O_CLOEXEC);
 
@@ -210,7 +216,7 @@ static int pvr_test_file(char *out, size_t len, const char *leaf)
 }
 
 /* The scratch UFO words from a read of kccb_inject ("ufo a b c d"). */
-static int read_ufos(const char *path, uint32_t w[4])
+int read_ufos(const char *path, uint32_t w[4])
 {
 	FILE *f = fopen(path, "re");
 	char line[256];
@@ -264,15 +270,19 @@ static long newest_ctx(uint32_t type)
  * fresh context of each type (compute, transfer, render: geometry and
  * fragment rings), through `ccb cmd=...`: each must be consumed (the
  * firmware's read offset reaches the write offset). The update commands must
- * write their value into the scratch UFO page. Then the contexts must still
+ * write their value into the scratch UFO page, and each fence waits for the value
+ * that is there: one that is not would stop the ring for good (fwcmd-fence has
+ * fences that wait). Then the contexts must still
  * be usable and destroyable, and a replay of --rec must match.
  */
 enum result t_fwcmd_ccb(struct dev *d, const struct opts *o, struct report *r)
 {
-	static const char *const cmds[] = {
-		"null", "fence", "update", "rmw_update", "unfenced_update", "unfenced_rmw_update",
-		"fence_pr", "pre_timestamp", "post_timestamp", "fbsc_invalidate", "priority",
-		"tq_2d", "tq_tdm", "abort",
+	/* with a UFO: the kernel refuses a key that the command does not use */
+	static const struct { const char *name; enum { NO_UFO, WAITS, SETS, ADDS } ufo; } cmds[] = {
+		{ "null", NO_UFO }, { "update", SETS }, { "fence", WAITS }, { "rmw_update", ADDS },
+		{ "fence_pr", WAITS }, { "unfenced_update", SETS }, { "unfenced_rmw_update", ADDS },
+		{ "pre_timestamp", NO_UFO }, { "post_timestamp", NO_UFO }, { "fbsc_invalidate", NO_UFO },
+		{ "priority", NO_UFO }, { "tq_2d", NO_UFO }, { "tq_tdm", NO_UFO }, { "abort", NO_UFO },
 	};
 	static const struct { uint32_t ctx, job; } rings[] = {
 		{ DRM_PVR_CTX_TYPE_COMPUTE, DRM_PVR_JOB_TYPE_COMPUTE },
@@ -297,22 +307,28 @@ enum result t_fwcmd_ccb(struct dev *d, const struct opts *o, struct report *r)
 			continue;
 		}
 		for (size_t c = 0; c < sizeof(cmds) / sizeof(cmds[0]); c++) {
-			const uint32_t value = 0x100 * (uint32_t)(k + 1) + (uint32_t)c;
+			const char *name = cmds[c].name;
+			uint32_t value = 0x100 * (uint32_t)(k + 1) + (uint32_t)c, w[4] = { 0 };
 
-			snprintf(line, sizeof(line), "ccb ctx=%ld job=%u cmd=%s ufo=1 value=%u", id, rings[k].job,
-				 cmds[c], value);
+			int l = snprintf(line, sizeof(line), "ccb ctx=%ld job=%u cmd=%s", id, rings[k].job, name);
+
+			if (cmds[c].ufo == WAITS) {
+				if (EXPECT_OK(r, read_ufos(path, w)))
+					continue;
+				value = w[1];
+			}
+			if (cmds[c].ufo != NO_UFO)
+				snprintf(line + l, sizeof(line) - (size_t)l, " ufo=1 value=%u", value);
 			int e = inject(path, line);
 
 			sent++;
-			if (EXPECT(r, e == 0, "%s ring, %s: %s", job_type_name(rings[k].job), cmds[c],
+			if (EXPECT(r, e == 0, "%s ring, %s: %s", job_type_name(rings[k].job), name,
 				   e == -ETIMEDOUT ? "not consumed in time" : errname(e)))
 				consumed++;
-			if (e == 0 && (!strcmp(cmds[c], "update") || !strcmp(cmds[c], "unfenced_update"))) {
-				uint32_t w[4];
-
+			if (e == 0 && cmds[c].ufo == SETS) {
 				if (EXPECT_OK(r, read_ufos(path, w)) == 0)
 					EXPECT(r, w[1] == value, "%s did not write its UFO: 0x%x, expected 0x%x",
-					       cmds[c], w[1], value);
+					       name, w[1], value);
 			}
 		}
 		/* an out-of-range payload size and an unknown command type */

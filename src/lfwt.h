@@ -283,6 +283,8 @@ struct replay_opts {
 
 	/* recombination (the stream contents stay the same) */
 	bool split;             /* submit every job of an array alone, chained by syncobjs */
+	uint32_t gap_ms;        /* split, and after every geometry job: wait for it, then sleep */
+	uint32_t gap_max;       /* at most this many of those pauses (0: no limit) */
 	bool merge;             /* submit consecutive submissions as one array */
 	bool shrink_freelists;  /* free lists start at the minimum and grow in small steps */
 	bool vm_churn;          /* map and unmap a scratch BO in every VM before each submission */
@@ -317,6 +319,8 @@ struct replay_stats {
 	uint64_t masked_pages;          /* skipped by the mask */
 	uint64_t mutations;
 	uint64_t pm_waits, pm_missed;   /* runtime suspends reached / not reached */
+	uint64_t gaps, gaps_off;        /* pauses after a geometry job; the GPU was off at their end */
+	uint64_t ts_jobs, ts_dropped;   /* jobs with a timestamp; submitted without it (driver < 1.2) */
 	uint64_t zero_pages;            /* compared pages that are all zero in the recording */
 	uint64_t corrupted_pages;       /* --corrupt-expect: pages compared against a flipped byte */
 	uint64_t droppable_jobs;        /* compute and transfer jobs in the recording */

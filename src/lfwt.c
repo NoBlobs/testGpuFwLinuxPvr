@@ -13,7 +13,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-#define VERSION "0.2"
+#define VERSION "0.3"
 
 int lfwt_trace;
 
@@ -27,11 +27,13 @@ T(t_rec_replay); T(t_rec_serial); T(t_rec_repeat); T(t_rec_parallel); T(t_rec_lo
 T(t_rec_split); T(t_rec_merge); T(t_rec_shrink); T(t_rec_vmchurn); T(t_rec_trace); T(t_rec_pm);
 T(t_rec_close); T(t_rec_kill); T(t_rec_destroy); T(t_rec_sweep); T(t_rec_detect); T(t_fuzz_stream);
 T(t_rt_limits); T(t_rec_flood); T(t_rec_hang); T(t_hwr_matrix); T(t_hwr_pm); T(t_hwr_storm);
-T(t_null_threads); T(t_sys_suspend); T(t_rec_churn);
+T(t_null_threads); T(t_rec_gap); T(t_geom_hold); T(t_sys_suspend); T(t_rec_churn);
 T(t_bo_map); T(t_vm_heaps); T(t_ctx_callstack); T(t_deps); T(t_ctx_faulty); T(t_hwr_recon);
 T(t_prio_latency); T(t_pm_load); T(t_fw_swap); T(t_fw_stall); T(t_rec_mix); T(t_rec_scenario); T(t_leaks);
 T(t_hwrt_layers); T(t_fwcmd_ccb); T(t_hwr_reset); T(t_stall_kick); T(t_fwccb_restart);
 T(t_fwcmd_slcflushinval); T(t_fwcmd_bp); T(t_fwcmd_zs_backing); T(t_fwcmd_zs_unbacking); T(t_fwcmd_regconfig); T(t_fwcmd_hwperf_update); T(t_fwcmd_hwperf_ctrl_blks); T(t_fwcmd_hwperf_custom); T(t_fwcmd_hwperf_enable_blks); T(t_fwcmd_hwperf_da_blks); T(t_fwcmd_coreclk); T(t_fwcmd_pdvfs_max); T(t_fwcmd_pdvfs_min); T(t_fwcmd_os_state); T(t_fwcmd_counter_dump); T(t_fwcmd_force_update); T(t_fwcmd_notify_woff); T(t_fwcmd_phr_cfg); T(t_fwcmd_wdg_cfg); T(t_fwcmd_stateflags); T(t_fwcmd_osid_prio); T(t_fwcmd_raw);
+T(t_fwcmd_ctx_table); T(t_fwcmd_ccb_wrap); T(t_fwcmd_fence); T(t_fwcmd_fence_destroy); T(t_fwcmd_checkpoint); T(t_fwcmd_bad_header);
+T(t_fwcmd_payload); T(t_fwcmd_cleanup); T(t_fwcmd_zsbuffer); T(t_fwcmd_pow); T(t_fwcmd_mmucache); T(t_fwcmd_empty); T(t_ctx_table); T(t_queue_deep); T(t_ctx_lost); T(t_job_timestamp); T(t_vm_bind); T(t_bind_race); T(t_bind_gate);
 #undef T
 
 const struct test tests[] = {
@@ -41,6 +43,8 @@ const struct test tests[] = {
 	{ "prime", "uapi", t_prime, 0, "dma-buf export/import, self import, mmap and sync of the dma-buf, exporter closed first" },
 	{ "vm", "uapi", t_vm, 0, "VM contexts, VM_MAP / VM_UNMAP bounds, heaps, partial and shared maps" },
 	{ "vm-race", "uapi", t_vm_race, 0, "threads mapping and unmapping in one VM (shared page table levels)" },
+	{ "vm-bind", "uapi", t_vm_bind, 0, "VM_BIND: refused arguments change nothing, replacing and partial unmaps, 100 binds and 100 jobs chained by syncobjs, each job writes through the map that is current" },
+	{ "bind-race", "uapi", t_bind_race, 0, "threads with VM_BIND, VM_MAP and VM_UNMAP on one VM and on their own, VMs destroyed with binds queued" },
 	{ "ctx", "uapi", t_ctx, 0, "CREATE_CONTEXT types, priorities, static state, handles (FW context create / cleanup)" },
 	{ "freelist", "uapi", t_freelist, 0, "CREATE_FREE_LIST parameter rules and backing BO (FW free list create / cleanup)" },
 	{ "hwrt", "uapi", t_hwrt, 0, "CREATE_HWRT_DATASET, free list references and destroy order (FW HWRT cleanup)" },
@@ -88,6 +92,18 @@ const struct test tests[] = {
 	{ "fwcmd-osid-prio", "fwcmd", t_fwcmd_osid_prio, T_NOT_ALL, "KCCB osid_prio through the test-only kccb_inject patch: valid, out of range, repeated, during a replay" },
 	{ "fwcmd-raw", "fwcmd", t_fwcmd_raw, T_NOT_ALL, "KCCB raw through the test-only kccb_inject patch: valid, out of range, repeated, during a replay" },
 	{ "fwcmd-ccb", "fwcmd", t_fwcmd_ccb, T_NOT_ALL, "every client CCB command type (null, abort, fence, update, timestamps, tq_2d, tq_tdm, ...) into the rings of fresh contexts: consumed, updates written" },
+	{ "fwcmd-ctx-table", "fwcmd", t_fwcmd_ctx_table, T_NOT_ALL, "80 live contexts (-n) kicked in turn, no GPU job: no kick may be lost (test patches 0001, 0002)" },
+	{ "fwcmd-ccb-wrap", "fwcmd", t_fwcmd_ccb_wrap, T_NOT_ALL, "4 rings wrapped with padding, then filled behind a fence and released (test patches 0001, 0002)" },
+	{ "fwcmd-fence", "fwcmd", t_fwcmd_fence, T_NOT_ALL, "rings blocked on a word and released by another ring; wrapping and 32-word fences (test patches 0001, 0002)" },
+	{ "fwcmd-fence-destroy", "fwcmd", t_fwcmd_fence_destroy, T_NOT_ALL, "contexts destroyed, or their fd closed, while blocked on a fence (test patches 0001, 0002)" },
+	{ "fwcmd-checkpoint", "fwcmd", t_fwcmd_checkpoint, T_NOT_ALL, "sync checkpoint fences and updates, and FORCE_UPDATE of a blocked ring (test patches 0001, 0002)" },
+	{ "fwcmd-bad-header", "fwcmd", t_fwcmd_bad_header, T_NOT_ALL, "a corrupt command header: the other rings go on, the GPU still suspends (test patches 0001, 0002)" },
+	{ "fwcmd-payload", "fwcmd", t_fwcmd_payload, T_NOT_ALL, "PRIORITY values, and POST_TIMESTAMP at addresses where nothing may be written (test patches 0001, 0002)" },
+	{ "fwcmd-cleanup", "fwcmd", t_fwcmd_cleanup, T_NOT_ALL, "CLEANUP of unused, idle and blocked contexts, and of null resources (test patches 0001, 0002)" },
+	{ "fwcmd-zsbuffer", "fwcmd", t_fwcmd_zsbuffer, T_NOT_ALL, "an on-demand ZS buffer: backed, failed, in use, unbacked, cleaned up (test patches 0001, 0002)" },
+	{ "fwcmd-pow", "fwcmd", t_fwcmd_pow, T_NOT_ALL, "power requests: units, latency, forced idle with a job waiting, cancel (test patches 0001, 0002)" },
+	{ "fwcmd-mmucache", "fwcmd", t_fwcmd_mmucache, T_NOT_ALL, "MMUCACHE with each flag, with and without a sync word (test patches 0001, 0002)" },
+	{ "fwcmd-empty", "fwcmd", t_fwcmd_empty, T_NOT_ALL, "free list and state flag updates with nothing to do (test patches 0001, 0002)" },
 	{ "hwr-reset", "hwr", t_hwr_reset, T_NOT_ALL, "soft and hard GPU resets forced by the kernel (test patch), with live objects and a replay: all works afterwards" },
 	{ "stall-kick", "hwr", t_stall_kick, T_NOT_ALL, "commands the firmware never sees (doorbell skipped, test patch): watchdog vs scheduler timeout, timed" },
 	{ "fwccb-restart", "hwr", t_fwccb_restart, T_NOT_ALL, "fake FWCCB GPU_RESTART, unknown and bad-magic messages (test patch): handled, device still works" },
@@ -104,6 +120,12 @@ const struct test tests[] = {
 	{ "deps", "hwr", t_deps, T_NOT_ALL, "job dependencies across contexts, fds (sync_file), processes, timeline points, signalled syncobjs and a chain; a future point is refused" },
 	{ "ctx-faulty", "hwr", t_ctx_faulty, T_NOT_ALL, "a context is refused (EIO) after a job, exactly when the scheduler timed out; other and new contexts keep working" },
 	{ "hwr-recon", "hwr", t_hwr_recon, T_NOT_ALL, "all-zero geometry and fragment jobs with growable free lists: free list reconstruction after the reset" },
+	{ "geom-hold", "hwr", t_geom_hold, T_NOT_ALL, "a geometry job without its fragment keeps the GPU on, until the fragment job, the dataset or the fd ends (kernel patch 06)" },
+	{ "bind-gate", "hwr", t_bind_gate, T_NOT_ALL, "binds behind a job that hangs: not applied before it ends, other VMs do not wait, applied across the reset; VM, fd and process gone while they wait" },
+	{ "ctx-table", "hwr", t_ctx_table, T_NOT_ALL, "80 contexts (-n) in 10 VMs with an all-zero job each, and a job waiting for all" },
+	{ "queue-deep", "hwr", t_queue_deep, T_NOT_ALL, "24 jobs queued on one HWRT dataset, destroyed while they wait" },
+	{ "ctx-lost", "hwr", t_ctx_lost, T_NOT_ALL, "GET_CONTEXT_STATE (driver 1.2) after guilty jobs: lost, guilty, fault address" },
+	{ "job-timestamp", "hwr", t_job_timestamp, T_NOT_ALL, "job timestamps (driver 1.2): page edges, unwritable memory, across a suspend" },
 	{ "null-threads", "hwr", t_null_threads, T_NOT_ALL, "threads submitting all-zero jobs on one fd and one context (-t, -n)" },
 	{ "rec-replay", "rec", t_rec_replay, T_NEEDS_REC, "replay a recording, compare every observed page" },
 	{ "rec-detect", "rec", t_rec_detect, T_NEEDS_REC, "negative controls: corrupted expected pages and dropped jobs must show as bad pages" },
@@ -117,6 +139,7 @@ const struct test tests[] = {
 	{ "rec-vmchurn", "rec", t_rec_vmchurn, T_NEEDS_REC, "a map and unmap in every VM before each submission (MMUCACHE)" },
 	{ "rec-trace", "rec", t_rec_trace, T_NEEDS_REC, "firmware trace mask changed before each submission (LOGTYPE_UPDATE)" },
 	{ "rec-pm", "rec", t_rec_pm, T_NEEDS_REC, "drain and wait for runtime suspend before every submission (POW)" },
+	{ "rec-gap", "rec", t_rec_gap, T_NEEDS_REC | T_NOT_ALL, "every geometry job alone, then the GPU idle past its autosuspend delay before the fragment job (kernel patch 06)" },
 	{ "rec-close", "rec", t_rec_close, T_NEEDS_REC, "close the fd right after submission N (-a), then a clean replay" },
 	{ "rec-kill", "rec", t_rec_kill, T_NEEDS_REC, "SIGKILL the replaying process after submission N, then a clean replay" },
 	{ "rec-destroy", "rec", t_rec_destroy, T_NEEDS_REC, "destroy every context right after submission N, then a clean replay" },
@@ -476,6 +499,7 @@ static void usage(FILE *f)
 "      --vm-churn         map and unmap a scratch BO in every VM before each submission\n"
 "      --trace-toggle     change the firmware trace mask before each submission\n"
 "      --pm-pause N       drain and wait for runtime suspend before every Nth submission\n"
+"      --gap MS           submit job by job, idle for MS after every geometry job\n"
 "      --mutate SEED      mutate (with --mutate-regs/--mutate-flags/--mutate-ctx)\n"
 "      --mutate-rate P    percent of jobs or contexts mutated (default 10)\n"
 "      --mutate-only N    only submission N\n"
@@ -567,6 +591,12 @@ static void print_replay(const char *name, enum result res, const struct replay_
 	if (st->pm_waits || st->pm_missed)
 		printf(", %llu suspends (%llu missed)", (unsigned long long)st->pm_waits,
 		       (unsigned long long)st->pm_missed);
+	if (st->gaps)
+		printf(", GPU off in %llu of %llu pauses after a geometry", (unsigned long long)st->gaps_off,
+		       (unsigned long long)st->gaps);
+	if (st->ts_jobs)
+		printf(", %llu timestamps (%llu not requested: driver < 1.2)", (unsigned long long)st->ts_jobs,
+		       (unsigned long long)st->ts_dropped);
 	if (st->compared_pages)
 		printf(", %llu pages all zero", (unsigned long long)st->zero_pages);
 	if (st->corrupted_pages)
@@ -692,7 +722,7 @@ int main(int argc, char **argv)
 
 	enum {
 		O_NOKMSG = 256, O_SERIAL, O_PRIO, O_ABORT, O_NOCMP, O_SPLIT, O_MERGE, O_SHRINK, O_CHURN,
-		O_TRACE, O_PMPAUSE, O_MUT, O_MUTRATE, O_MUTONLY, O_CORRUPT, O_DROP, O_MUTREGS, O_MUTFLAGS, O_MUTCTX,
+		O_TRACE, O_PMPAUSE, O_GAP, O_MUT, O_MUTRATE, O_MUTONLY, O_CORRUPT, O_DROP, O_MUTREGS, O_MUTFLAGS, O_MUTCTX,
 		O_MASK, O_SAVE, O_RECS, O_TIMING, O_NOWAIT, O_ARTIF, O_FAULT, O_FAULTP, O_FAULTT, O_LEARN,
 	};
 	static const struct option lo[] = {
@@ -722,6 +752,7 @@ int main(int argc, char **argv)
 		{ "vm-churn", no_argument, 0, O_CHURN },
 		{ "trace-toggle", no_argument, 0, O_TRACE },
 		{ "pm-pause", required_argument, 0, O_PMPAUSE },
+		{ "gap", required_argument, 0, O_GAP },
 		{ "mutate", required_argument, 0, O_MUT },
 		{ "mutate-rate", required_argument, 0, O_MUTRATE },
 		{ "mutate-only", required_argument, 0, O_MUTONLY },
@@ -770,6 +801,7 @@ int main(int argc, char **argv)
 		case O_SHRINK: ro.shrink_freelists = true; break;
 		case O_CHURN: ro.vm_churn = true; break;
 		case O_TRACE: ro.trace_toggle = true; break;
+		case O_GAP: ro.gap_ms = (uint32_t)strtoul(optarg, nullptr, 0); break;
 		case O_PMPAUSE: ro.pm_pause = (uint32_t)strtoul(optarg, nullptr, 0); break;
 		case O_MUT: ro.mutate_seed = strtoull(optarg, nullptr, 0); break;
 		case O_MUTRATE: ro.mutate_rate = (uint32_t)strtoul(optarg, nullptr, 0); break;

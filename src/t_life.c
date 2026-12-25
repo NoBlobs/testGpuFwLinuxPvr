@@ -14,6 +14,7 @@
 #include <signal.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -126,6 +127,8 @@ int populate(struct dev *d, int fd)
 			  DRM_PVR_BO_ALLOW_CPU_USERSPACE_ACCESS, &b)))
 		return err;
 	memset(b.map, 0x5a, 1 << 20);
+	/* a mapping left behind would keep the file open after close(fd): nothing would be cleaned up */
+	munmap(b.map, 1 << 20);
 	return syncobj_create(fd, true, &so);
 }
 
@@ -328,6 +331,7 @@ enum result t_null_destroy(struct dev *d, const struct opts *o, struct report *r
 {
 	static struct null_env n;
 	const uint32_t jobs = OPT(o->iters, 8u);
+	uint32_t queued = 0;
 	int fd = dev_fd(d);
 
 	if (fd < 0)
@@ -337,11 +341,17 @@ enum result t_null_destroy(struct dev *d, const struct opts *o, struct report *r
 		uint32_t so;
 
 		SETUP(syncobj_create(fd, false, &so));
-		EXPECT_OK(r, null_submit(d, fd, &n, DRM_PVR_JOB_TYPE_COMPUTE, so));
+		int e = null_submit(d, fd, &n, DRM_PVR_JOB_TYPE_COMPUTE, so);
+
+		/* lost to the first jobs already (driver 1.2): those are what there is to destroy */
+		if (e == -EIO && queued && ctx_is_lost(fd, n.cc))
+			break;
+		EXPECT_OK(r, e);
+		queued++;
 	}
 	EXPECT_OK(r, ctx_destroy(fd, n.cc));
 	close(fd);
-	snprintf(r->detail, sizeof(r->detail), "%u jobs queued, then context and fd destroyed", jobs);
+	snprintf(r->detail, sizeof(r->detail), "%u jobs queued, then context and fd destroyed", queued);
 	dev_health(d, o, r, "destroying a context with queued all-zero jobs");
 	return R_PASS;
 }

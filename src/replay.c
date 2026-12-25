@@ -20,6 +20,8 @@
  */
 #include "lfwt.h"
 #include "rec.h"
+#include "uapi_vk1.4.h"
+#include "cache.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -200,9 +202,17 @@ static int ps_load(const char *path, struct pageset *s, bool with_hash)
 struct rbo {
 	uint32_t h;
 	uint64_t size, flags;
-	uint64_t va;            /* first GPU mapping in the recording, for messages */
+	uint64_t va;            /* first GPU mapping in the recording */
 	void *map;
+	uint64_t *ts;           /* offsets of the job timestamps written here */
+	uint32_t nts;
 };
+
+static void rbo_free(struct rbo *b)
+{
+	free(b->ts);
+	free(b);
+}
 
 #define MAX_RFD 1024
 
@@ -210,6 +220,7 @@ struct rfd {
 	int fd;
 	struct hm bo, vm, ctx, fl, hwrt, so;
 	uint32_t scratch;       /* vm_churn: a BO to map and unmap */
+	bool has_ts;            /* the driver and the firmware write job timestamps */
 };
 
 struct pending {
@@ -226,6 +237,7 @@ struct batch {
 	uint32_t *nops;
 	uint32_t *priv;
 	void **owned;                   /* mutated stream copies */
+	uint64_t *ts;                   /* timestamp addresses, or 0 */
 	uint32_t records;               /* recorded submissions in the batch */
 };
 
@@ -337,7 +349,7 @@ static void rfd_free(struct rfd *f, bool destroy_ctx)
 
 			if (b->map)
 				munmap(b->map, b->size);
-			free(b);
+			rbo_free(b);
 		}
 	close(f->fd);
 	hm_free(&f->bo);
@@ -510,6 +522,7 @@ static void batch_reserve(struct batch *b, uint32_t n)
 	b->nops = realloc(b->nops, cap * sizeof(*b->nops));
 	b->priv = realloc(b->priv, cap * sizeof(*b->priv));
 	b->owned = realloc(b->owned, cap * sizeof(*b->owned));
+	b->ts = realloc(b->ts, cap * sizeof(*b->ts));
 	b->cap = cap;
 }
 
@@ -522,6 +535,58 @@ static void batch_clear(struct batch *b)
 	b->n = 0;
 	b->records = 0;
 	b->f = nullptr;
+}
+
+/* Remember where a job writes its timestamp: the time there differs in every run. */
+static void ts_note(struct rp *p, struct rfd *f, uint64_t addr)
+{
+	p->st->ts_jobs++;
+	for (uint32_t s = 0; s < f->bo.cap; s++) {
+		struct rbo *b = f->bo.k[s] ? (struct rbo *)(uintptr_t)f->bo.v[s] : nullptr;
+
+		if (!b || !b->va || addr < b->va || addr - b->va + sizeof(struct job_timestamp) > b->size)
+			continue;
+		for (uint32_t i = 0; i < b->nts; i++)
+			if (b->ts[i] == addr - b->va)
+				return;
+		uint64_t *t = realloc(b->ts, (b->nts + 1) * sizeof(*t));
+
+		if (!t)
+			return;
+		b->ts = t;
+		b->ts[b->nts++] = addr - b->va;
+		return;
+	}
+}
+
+/*
+ * Zero the times written in [off, off + n) of a BO, in copies of both sides of the
+ * comparison. That a timestamp was written is still compared, unless this device has none.
+ */
+static bool ts_hide(const struct rfd *f, const struct rbo *b, uint64_t off, uint64_t n,
+		    const uint8_t **got, const uint8_t **want)
+{
+	static uint8_t g[4096], w[4096];
+	const size_t len = f->has_ts ? sizeof(((struct job_timestamp *)nullptr)->time_ns) :
+				       sizeof(struct job_timestamp);
+	bool any = false;
+
+	for (uint32_t i = 0; i < b->nts; i++) {
+		if (b->ts[i] < off || b->ts[i] + sizeof(struct job_timestamp) > off + n)
+			continue;
+		if (!any) {
+			memcpy(g, *got, n);
+			memcpy(w, *want, n);
+		}
+		any = true;
+		memset(g + (b->ts[i] - off), 0, len);
+		memset(w + (b->ts[i] - off), 0, len);
+	}
+	if (any) {
+		*got = g;
+		*want = w;
+	}
+	return any;
 }
 
 /* Translate one recorded submission into the batch. */
@@ -548,6 +613,9 @@ static int batch_add(struct rp *p, struct rfd *f, const struct rec_submit *s, co
 		const struct drm_pvr_sync_op *rops = (const void *)q;
 
 		q += (size_t)rj->nsync * sizeof(*rops);
+		const uint64_t *ext = (const void *)q;
+
+		q += rec_pad8(rj->ext_len);
 		if (q > end)
 			return -EPROTO;
 		if (rj->type == DRM_PVR_JOB_TYPE_COMPUTE || rj->type == DRM_PVR_JOB_TYPE_TRANSFER_FRAG) {
@@ -566,6 +634,13 @@ static int batch_add(struct rp *p, struct rfd *f, const struct rec_submit *s, co
 		b->nops[k] = rj->nsync;
 		b->priv[k] = 0;
 		b->owned[k] = nullptr;
+		b->ts[k] = rj->ext_len >= sizeof(*ext) ? *ext : 0;
+		if (b->ts[k])
+			ts_note(p, f, b->ts[k]);
+		if (b->ts[k] && !f->has_ts) {
+			b->ts[k] = 0;
+			p->st->ts_dropped++;
+		}
 		uint32_t flags = rj->flags;
 
 		if (p->ro->mutate_seed)
@@ -629,6 +704,28 @@ static void drop_job(struct rp *p, struct rfd *f, const struct drm_pvr_sync_op *
 			(unsigned long long)p->st->droppable_jobs);
 }
 
+/* submit(), with the timestamp addresses when there are any. */
+static int submit_ts(int fd, const struct drm_pvr_job *jobs, const uint64_t *ts, uint32_t n)
+{
+	bool any = false;
+
+	for (uint32_t i = 0; i < n; i++)
+		any |= ts[i] != 0;
+	if (!any)
+		return submit(fd, jobs, n);
+	struct job_ts *j = calloc(n, sizeof(*j));
+
+	if (!j)
+		return -ENOMEM;
+	for (uint32_t i = 0; i < n; i++)
+		j[i] = (struct job_ts){ .job = jobs[i], .timestamp_addr = ts[i] };
+	struct drm_pvr_ioctl_submit_jobs_args a = { .jobs = DRM_PVR_OBJ_ARRAY(n, j) };
+	int e = xioctl(fd, DRM_IOCTL_PVR_SUBMIT_JOBS, &a);
+
+	free(j);
+	return e;
+}
+
 /* Submit jobs [from, from + n) of the batch as one ioctl. `chain`: wait for this syncobj first. */
 static int batch_issue(struct rp *p, uint32_t from, uint32_t n, uint32_t chain)
 {
@@ -661,7 +758,7 @@ static int batch_issue(struct rp *p, uint32_t from, uint32_t n, uint32_t chain)
 								    .flags = DRM_PVR_SYNC_OP_FLAG_SIGNAL };
 		b->jobs[i].sync_ops = (struct drm_pvr_obj_array)DRM_PVR_OBJ_ARRAY(no, b->ops[i]);
 	}
-	int e = submit(f->fd, b->jobs + from, n);
+	int e = submit_ts(f->fd, b->jobs + from, b->ts + from, n);
 
 	cmp_ret(p, 0, e, "SUBMIT_JOBS");
 	for (uint32_t i = from; i < from + n; i++) {
@@ -689,6 +786,26 @@ static int batch_issue(struct rp *p, uint32_t from, uint32_t n, uint32_t chain)
 	return e;
 }
 
+/*
+ * Between a geometry job and its fragment job: let the geometry end, and leave the
+ * GPU with nothing to do for gap_ms, long enough for the kernel to power it off.
+ */
+static void geometry_gap(struct rp *p)
+{
+	char st[32];
+
+	if (p->ro->gap_max && p->st->gaps >= p->ro->gap_max)
+		return;
+	if (drain(p) == R_TIMEOUT) {
+		p->stop = true;
+		return;
+	}
+	usleep(p->ro->gap_ms * 1000);
+	p->st->gaps++;
+	if (!dev_power_read(p->devpath, "runtime_status", st, sizeof(st)) && !strcmp(st, "suspended"))
+		p->st->gaps_off++;
+}
+
 /* Submit the batch: whole, or job by job (split). Then the abort point. */
 static void batch_flush(struct rp *p)
 {
@@ -698,12 +815,15 @@ static void batch_flush(struct rp *p)
 		batch_clear(b);
 		return;
 	}
-	if (p->ro->split) {
+	if (p->ro->split || p->ro->gap_ms) {
 		uint32_t prev = 0;
 
 		for (uint32_t i = 0; i < b->n && !p->stop; i++) {
-			if (batch_issue(p, i, 1, prev) == 0)
-				prev = b->priv[i];
+			if (batch_issue(p, i, 1, prev))
+				continue;
+			prev = b->priv[i];
+			if (p->ro->gap_ms && b->jobs[i].type == DRM_PVR_JOB_TYPE_GEOMETRY)
+				geometry_gap(p);
 		}
 	} else {
 		batch_issue(p, 0, b->n, 0);
@@ -816,6 +936,8 @@ static void do_expect(struct rp *p, struct rfd *f, const struct rec_data *d)
 		p->res = result_worse(p->res, R_FAIL);
 		return;
 	}
+	if (b->flags & BO_CPU_CACHED)
+		cache_sync(cpu + d->offset, d->len);
 	for (uint64_t off = 0, idx = 0; off < d->len; off += pg, idx++) {
 		uint64_t n = d->len - off < pg ? d->len - off : pg;
 		uint64_t key = page_key(p->recno, idx);
@@ -827,6 +949,9 @@ static void do_expect(struct rp *p, struct rfd *f, const struct rec_data *d)
 		}
 		p->st->compared_pages++;
 		const uint8_t *want = exp + off;
+
+		if (b->nts)
+			ts_hide(f, b, d->offset + off, n, &got, &want);
 		static uint8_t flipped[4096];
 
 		if (!memchr_nonzero(want, n))
@@ -926,6 +1051,11 @@ static void step(struct rp *p, uint32_t type, const uint8_t *pl, uint32_t len)
 		}
 		p->f[r->fd] = calloc(1, sizeof(struct rfd));
 		p->f[r->fd]->fd = fd;
+		struct drm_pvr_dev_query_fw_info fi = { 0 };
+		uint32_t sz = sizeof(fi);
+
+		p->f[r->fd]->has_ts = pvr_query(fd, DRM_PVR_DEV_QUERY_FW_INFO_GET, &fi, &sz) == 0 &&
+				      (fi._padding_4 & FW_INFO_TIMESTAMPS);
 		break;
 	}
 	case REC_CLOSE: {
@@ -952,16 +1082,22 @@ static void step(struct rp *p, uint32_t type, const uint8_t *pl, uint32_t len)
 	}
 	case REC_BO_CREATE: {
 		const struct rec_bo_create *r = (const void *)pl;
+		uint64_t flags = r->flags;
 		uint32_t h = 0;
 
-		e = bo_create(f->fd, r->size, r->flags, &h);
+		e = bo_create(f->fd, r->size, flags, &h);
+		if (e == -EINVAL && r->c.ret == 0 && (flags & BO_CPU_CACHED)) {
+			/* a driver without cached memory: the GPU sees no difference */
+			flags &= ~BO_CPU_CACHED;
+			e = bo_create(f->fd, r->size, flags, &h);
+		}
 		cmp_ret(p, r->c.ret, e, "CREATE_BO");
 		if (e == 0 && r->c.ret == 0) {
 			struct rbo *b = calloc(1, sizeof(*b));
 
-			*b = (struct rbo){ .h = h, .size = r->size, .flags = r->flags };
+			*b = (struct rbo){ .h = h, .size = r->size, .flags = flags };
 			if (hm_get(&f->bo, r->handle, &v))
-				free((void *)(uintptr_t)v);
+				rbo_free((struct rbo *)(uintptr_t)v);
 			hm_put(&f->bo, r->handle, (uint64_t)(uintptr_t)b);
 		} else if (e == 0) {
 			gem_close(f->fd, h);
@@ -977,7 +1113,7 @@ static void step(struct rp *p, uint32_t type, const uint8_t *pl, uint32_t len)
 			if (b->map)
 				munmap(b->map, b->size);
 			e = gem_close(f->fd, b->h);
-			free(b);
+			rbo_free(b);
 			hm_put(&f->bo, r->handle, 0);
 		} else {
 			e = gem_close(f->fd, MISSING);
@@ -1219,6 +1355,8 @@ static void step(struct rp *p, uint32_t type, const uint8_t *pl, uint32_t len)
 
 		if (cpu && d->offset + d->len <= b->size) {
 			memcpy(cpu + d->offset, d + 1, d->len);
+			if (b->flags & BO_CPU_CACHED)
+				cache_sync(cpu + d->offset, d->len);
 			p->st->uploads++;
 		} else {
 			cmp_ret(p, 0, -EINVAL, "upload into a BO this run cannot map");
@@ -1270,9 +1408,11 @@ static int rec_open(const char *path, struct recfile *rf)
 		return -errno;
 	const struct rec_file_hdr *h = (const void *)rf->base;
 
-	if (memcmp(h->magic, REC_MAGIC, 8) || h->version != REC_VERSION) {
+	if (memcmp(h->magic, REC_MAGIC, 8) || h->version < REC_VERSION_MIN ||
+	    h->version > REC_VERSION) {
 		munmap(rf->base, rf->size);
-		fprintf(stderr, "%s: not a linuxfwtest recording (version %u)\n", path, REC_VERSION);
+		fprintf(stderr, "%s: not a linuxfwtest recording (versions %u to %u)\n", path, REC_VERSION_MIN,
+			REC_VERSION);
 		return -EINVAL;
 	}
 	if (h->page_size != 4096)
@@ -1395,6 +1535,7 @@ static enum result replay_core(const char *devpath, const char *path, const stru
 	free(p->b.nops);
 	free(p->b.priv);
 	free(p->b.owned);
+	free(p->b.ts);
 	free(p->pend);
 	free(p);
 	munmap(rf.base, rf.size);
@@ -1623,7 +1764,7 @@ const char *replay_default_mask(const char *rec)
 /* ------------------------------------------------------------ info */
 struct info {
 	uint64_t count[REC_MAX], bytes[REC_MAX];
-	uint64_t jobs[4], ok_submits, stream_bytes;
+	uint64_t jobs[4], ok_submits, stream_bytes, timestamps;
 	uint32_t fds;
 	char note[256];
 };
@@ -1648,7 +1789,9 @@ static bool count_cb(void *ctx, uint32_t type, const uint8_t *pl, uint32_t len)
 			if (j->type < 4)
 				in->jobs[j->type]++;
 			in->stream_bytes += j->stream_len;
-			q += sizeof(*j) + rec_pad8(j->stream_len) + (size_t)j->nsync * sizeof(struct drm_pvr_sync_op);
+			in->timestamps += j->ext_len != 0;
+			q += sizeof(*j) + rec_pad8(j->stream_len) +
+			     (size_t)j->nsync * sizeof(struct drm_pvr_sync_op) + rec_pad8(j->ext_len);
 		}
 	}
 	if (type == REC_OPEN)
@@ -1708,6 +1851,8 @@ int replay_info(const char *path)
 	       (unsigned long long)in.jobs[0], (unsigned long long)in.jobs[1],
 	       (unsigned long long)in.jobs[2], (unsigned long long)in.jobs[3],
 	       (unsigned long long)in.stream_bytes);
+	if (in.timestamps)
+		printf("  %llu jobs write a timestamp\n", (unsigned long long)in.timestamps);
 	munmap(rf.base, rf.size);
 	return 0;
 }
