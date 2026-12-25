@@ -4,3 +4,5 @@ build*/
 *.hash
 out/
 artifacts/
+docs/_build/
+docs/.venv/

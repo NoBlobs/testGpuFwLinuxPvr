@@ -1,0 +1,54 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Copyright (C) 2026 Thalles Campagnani
+# Build for x86-64 and riscv64. The tests need a PowerVR GPU: they don't run here.
+name: build
+
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["docs/**", "**.md"]
+  pull_request:
+    paths-ignore: ["docs/**", "**.md"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    container: debian:trixie        # GCC 14
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86-64
+            cc: gcc
+            packages: gcc libc6-dev
+          - arch: riscv64
+            cc: riscv64-linux-gnu-gcc
+            packages: gcc-riscv64-linux-gnu libc6-dev-riscv64-cross
+    steps:
+      - name: Install the tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git make \
+            ${{ matrix.packages }}
+      - uses: actions/checkout@v4
+      - name: Build
+        run: make -j"$(nproc)" CC=${{ matrix.cc }}
+      - name: Print the list of tests
+        if: matrix.arch == 'x86-64'
+        run: build/testGpuFwLinuxPvr list
+      - uses: actions/upload-artifact@v4
+        if: matrix.arch == 'riscv64'
+        with:
+          name: testGpuFwLinuxPvr-riscv64
+          path: |
+            build/testGpuFwLinuxPvr
+            build/liblfwt-rec.so
