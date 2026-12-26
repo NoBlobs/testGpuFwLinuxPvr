@@ -56,17 +56,17 @@ License: GPL-2.0-only OR MIT, like the driver.
  #include "pvr_device.h"
  #include "pvr_fw_trace.h"
 +#include "pvr_kccb_inject.h"
+ #include "pvr_perf.h"
  
  #include <linux/dcache.h>
- #include <linux/debugfs.h>
-@@ -18,6 +19,7 @@
+@@ -19,6 +20,7 @@
  
  static const struct pvr_debugfs_entry pvr_debugfs_entries[] = {
  	{"pvr_fw", pvr_fw_trace_debugfs_init},
 +	{"pvr_test", pvr_kccb_inject_debugfs_init},
+ 	{"pvr_perf", pvr_perf_debugfs_init},
  };
  
- void
 --- a/drivers/gpu/drm/imagination/pvr_ccb.c
 +++ b/drivers/gpu/drm/imagination/pvr_ccb.c
 @@ -130,6 +130,21 @@
