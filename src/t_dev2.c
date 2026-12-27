@@ -227,7 +227,7 @@ enum result t_fw_stall(struct dev *d, const struct opts *o, struct report *r)
 {
 	(void)o;
 	const char *dir = getenv("LFWT_FW_STALL_DIR");
-	char orig[256] = "";
+	char orig[256] = "", ctl[16] = "auto";
 	struct stall_ev ev = { -1, -1, -1 };
 	struct kfollow kf;
 
@@ -244,7 +244,9 @@ enum result t_fw_stall(struct dev *d, const struct opts *o, struct report *r)
 	/*
 	 * Keep the GPU on: the watchdog only looks while it is in use. Otherwise the
 	 * autosuspend fails first, and the driver recovers from that on the next use.
+	 * The setting belongs to the device, so a reload of the module keeps it.
 	 */
+	dev_power_read(d->path, "control", ctl, sizeof(ctl));
 	dev_power_write(d->path, "control", "on");
 	const bool follow = kmsg_follow_open(&kf) == 0;
 	uint32_t vm, h;
@@ -264,6 +266,7 @@ enum result t_fw_stall(struct dev *d, const struct opts *o, struct report *r)
 	snprintf(r->detail, sizeof(r->detail), "FW stalled at %.0f ms, reset at %.0f ms, %s", ev.stalled,
 		 ev.reset, ev.lost >= 0 ? "device lost" : "device not lost");
 	EXPECT_OK(r, reload_with(d, orig));
+	dev_power_write(d->path, "control", ctl);
 	dev_sanity(d, r);
 	return R_PASS;
 }
